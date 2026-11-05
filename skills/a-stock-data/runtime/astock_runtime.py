@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """a-stock-data 运行时 —— 由 scripts/build_runtime.py 从 SKILL.md 生成，请勿手改。
 
-生成源：SKILL.md（sha256 3776ed0d285e51a4…）
+生成源：SKILL.md（sha256 c364a93c330b5a0c…）
 生成物：skills/a-stock-data/runtime/astock_runtime.py
 重新生成：python scripts/build_runtime.py
 
@@ -610,7 +610,7 @@ def tencent_kline(code, period='day', adjust=None, start=None, end=None, count=3
     if not rows:
         raise RuntimeError(f'腾讯 K 线 {symbol} {period} 在所给区间内 0 根（未上市/停牌区间/代码有误）')
     if any((min(r['open'], r['high'], r['low'], r['close']) <= 0 for r in rows)):
-        raise RuntimeError(f"腾讯 {adjust or '原始'} 价格出现 ≤0（等差复权口径的副作用）；请改用 adjust='' 取不复权价，再用 §1.6 sina_adjust_factor + apply_adjust")
+        raise RuntimeError(f"腾讯 {adjust or '原始'} 价格出现 ≤0（等差复权口径的副作用）；个股请改用 adjust='' 取不复权价，再用 §1.6 sina_adjust_factor + apply_adjust 比例复权；基金长区间请用 hfq")
     frame = _v39_frame(rows, 'tencent', ' | '.join((h + '/appstock/app/fqkline/get' for h in used_hosts)))
     frame.insert(0, 'code', symbol)
     frame.insert(1, 'adjust', adjust or 'none')
@@ -830,13 +830,16 @@ def baidu_kline_with_ma(code: str, start_time: str='') -> dict:
     rows = md.get('marketData', '').split(';')
     return {'keys': keys, 'rows': rows}
 
-# ---- SKILL.md block 13 (in 129 行 → out 85 行) ----
+# ---- SKILL.md block 13 (in 162 行 → out 117 行) ----
 import json
 import re
 import requests
 
 def sina_adjust_factor(code: str, kind: str='qfq') -> list:
-    """新浪复权因子序列 — kind='qfq'(前复权) | 'hfq'(后复权)，按日期倒序（最新在前）"""
+    """新浪复权因子序列 — kind='qfq'(前复权) | 'hfq'(后复权)，按日期倒序（最新在前）
+
+    个股返回 date/factor；基金（ETF/LOF）另含 split/dividend，对应 s/u 等差+折算口径。
+    """
     if kind not in ('qfq', 'hfq'):
         raise ValueError(f"kind 只能是 'qfq' 或 'hfq'，收到 {kind!r}")
     raw = str(code).strip()
@@ -855,7 +858,16 @@ def sina_adjust_factor(code: str, kind: str='qfq') -> list:
         data, _ = json.JSONDecoder().raw_decode(text[brace:])
     except json.JSONDecodeError as e:
         raise RuntimeError(f'新浪复权因子 JSON 解析失败（{symbol}/{kind}）: {e}') from e
-    return [{'date': it['d'], 'factor': float(it['f'])} for it in data.get('data', [])]
+    rows = []
+    for it in data.get('data', []):
+        row = {'date': it['d'], 'factor': float(it['f'])}
+        if 's' in it or 'u' in it:
+            try:
+                row.update(split=float(it['s']), dividend=float(it['u']))
+            except (KeyError, TypeError, ValueError) as e:
+                raise RuntimeError(f'新浪基金复权因子 s/u 格式异常（{symbol}/{kind}）: {e}') from e
+        rows.append(row)
+    return rows
 
 def apply_adjust(bars, factors: list, kind: str='qfq', price_keys=('open', 'high', 'low', 'close')):
     """把复权因子套到不复权 K 线上。
@@ -869,12 +881,23 @@ def apply_adjust(bars, factors: list, kind: str='qfq', price_keys=('open', 'high
       - `hfq`（后复权）因子是**乘数**：`后复权价 = 不复权价 × factor`
     传错方向不会报错，只会把历史价格放大/缩小几倍（见下方实测对照表）。
 
+    基金（ETF/LOF）每行带 split/dividend，走 s/u 等差+折算口径：
+      - qfq：`v / split - dividend`；hfq：`(v + dividend) * split`
+    输出保留 4 位小数，另记 adj_split/adj_dividend；基金 qfq 舍入后非正价抛错，长区间改用 hfq。
+
     因子表是「生效日 → 因子」的阶梯，每根 K 线取**不晚于它**的最近一个因子。
     """
     if kind not in ('qfq', 'hfq'):
         raise ValueError(f"kind 只能是 'qfq' 或 'hfq'，收到 {kind!r}")
     if not factors:
         raise ValueError('复权因子列表为空，无法复权。请先确认 sina_adjust_factor() 是否取到数据（新浪对不支持的标的会返回空 data），不要用未复权价继续计算。')
+    fund_mode = all(('split' in f and 'dividend' in f for f in factors))
+    if not fund_mode and any(('split' in f or 'dividend' in f for f in factors)):
+        raise RuntimeError('复权因子表口径混杂：基金每行必须同时含 split/dividend')
+    if fund_mode:
+        for f in factors:
+            if f['split'] <= 0 or f['factor'] != 1:
+                raise RuntimeError('基金复权因子异常：split 必须 >0，factor 必须为 1')
     is_df = hasattr(bars, 'columns') and hasattr(bars, 'to_dict')
     if is_df:
         date_col = next((c for c in ('date', 'datetime') if c in bars.columns), None)
@@ -893,18 +916,27 @@ def apply_adjust(bars, factors: list, kind: str='qfq', price_keys=('open', 'high
     out, i, cur = ([], 0, None)
     for bar in sorted(rows, key=lambda b: b['date']):
         while i < len(fac) and fac[i]['date'] <= bar['date']:
-            cur = fac[i]['factor']
+            cur = fac[i] if fund_mode else fac[i]['factor']
             i += 1
         if cur is None:
             raise RuntimeError(f"K 线日期 {bar['date']} 早于因子序列最早日 {fac[0]['date']}，无法复权；不返回未复权价以免与已复权行混淆。")
-        if cur == 0:
+        factor = cur['factor'] if fund_mode else cur
+        if factor == 0:
             raise RuntimeError(f"复权因子为 0（{bar['date']}），无法换算")
         nb = dict(bar)
         for k in price_keys:
             if k in nb and nb[k] is not None:
                 v = float(nb[k])
-                nb[k] = round(v / cur if kind == 'qfq' else v * cur, 4)
-        nb['adj_factor'] = cur
+                if fund_mode:
+                    v = v / cur['split'] - cur['dividend'] if kind == 'qfq' else (v + cur['dividend']) * cur['split']
+                    nb[k] = round(v, 4)
+                    if kind == 'qfq' and nb[k] <= 0:
+                        raise RuntimeError(f"基金前复权价格 ≤0（{bar['date']}/{k}），长区间请改用 hfq")
+                else:
+                    nb[k] = round(v / factor if kind == 'qfq' else v * factor, 4)
+        nb['adj_factor'] = factor
+        if fund_mode:
+            nb.update(adj_split=cur['split'], adj_dividend=cur['dividend'])
         out.append(nb)
     if is_df:
         import pandas as pd

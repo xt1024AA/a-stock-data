@@ -1,6 +1,6 @@
 {
   "generatedBy": "scripts/build_runtime.py",
-  "skillSha256": "3776ed0d285e51a478e2bdefef728640954389db5c932afab175c7aa7cd62772",
+  "skillSha256": "c364a93c330b5a0c305cc2d5e9068416368d8fe2b40b8a332be573752e6fd5f6",
   "softStubs": [],
   "blocks": 91,
   "endpointCount": 104,
