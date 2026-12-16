@@ -226,4 +226,4 @@ python scripts/build_runtime.py --check && python scripts/check_skill_contract.p
 - `CHANGELOG.md`：本分支的插件记录与上游的版本记录都写在文件顶部 —— 两段都保留，按日期从新到旧排。
 
 改完 `SKILL.md`（含解决冲突）必须重建一次，否则 `--check` 会报生成物与源文件不同步。
-运行时只是内容更新时，**不用**改 `lib/`；重启 DSH 即可让新运行时生效（`astock_probe` 的版本号可用于确认）。
+运行时只是内容更新时，**不用**改 `lib/`；重启 DSH 即可让新运行时生效（`astock_probe` 的版本号来自 `lib/index.js` 的 `VERSION` 常量，发版时须与 `package.json` 的 version 一起改）。
