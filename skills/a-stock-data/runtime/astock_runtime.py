@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """a-stock-data 运行时 —— 由 scripts/build_runtime.py 从 SKILL.md 生成，请勿手改。
 
-生成源：SKILL.md（sha256 c364a93c330b5a0c…）
+生成源：SKILL.md（sha256 f9e67c5ee7eb5187…）
 生成物：skills/a-stock-data/runtime/astock_runtime.py
 重新生成：python scripts/build_runtime.py
 
@@ -212,7 +212,8 @@ def to_joinquant(code: str) -> str:
         raise ValueError(f'{code!r} 是北交所证券；聚宽公开文档未给出北交所后缀，不做转换')
     return f"{digits}.{('XSHG' if market == 'sh' else 'XSHE')}"
 
-# ---- SKILL.md block 3 (in 59 行 → out 29 行) ----
+# ---- SKILL.md block 3 (in 63 行 → out 33 行) ----
+import threading
 import time
 import random
 import requests
@@ -222,17 +223,20 @@ EM_SESSION = requests.Session()
 from typing import Optional
 EM_MIN_INTERVAL = 1.0
 _em_last_call = [0.0]
+_em_lock = threading.Lock()
 
 def em_get(url: str, params: Optional[dict]=None, headers: Optional[dict]=None, timeout: int=15, **kwargs):
     """东财统一请求入口：自动节流 + 复用 session + 默认 UA。
-    所有 eastmoney.com 接口都应通过它请求，避免高频被封 IP。"""
-    wait = EM_MIN_INTERVAL - (time.time() - _em_last_call[0])
-    if wait > 0:
-        time.sleep(wait + random.uniform(0.1, 0.5))
-    try:
-        return EM_SESSION.get(url, params=params, headers=headers, timeout=timeout, **kwargs)
-    finally:
-        _em_last_call[0] = time.time()
+    所有 eastmoney.com 接口都应通过它请求，避免高频被封 IP。
+    整个请求期间占着锁：不要传 stream=True，也不要在 hooks 回调里再调 em_get（会卡死）。"""
+    with _em_lock:
+        wait = EM_MIN_INTERVAL - (time.time() - _em_last_call[0])
+        if wait > 0:
+            time.sleep(wait + random.uniform(0.1, 0.5))
+        try:
+            return EM_SESSION.get(url, params=params, headers=headers, timeout=timeout, **kwargs)
+        finally:
+            _em_last_call[0] = time.time()
 
 def eastmoney_datacenter(report_name: str, columns: str='ALL', filter_str: str='', page_size: int=50, sort_columns: str='', sort_types: str='-1') -> list[dict]:
     """东财数据中心统一查询 — 龙虎榜/解禁/融资融券/大宗交易/股东户数/分红 共用（已内置限流）"""
@@ -485,7 +489,7 @@ def tencent_quote(codes: list[str]) -> dict[str, dict]:
             q['stale_reason'] = '成交量为 0（停牌 / 未开盘 / 废码），报价非当日真实成交'
     return result
 
-# ---- SKILL.md block 6 (in 164 行 → out 129 行) ----
+# ---- SKILL.md block 6 (in 198 行 → out 157 行) ----
 import time
 from datetime import date, datetime, timedelta
 TENCENT_KLINE_HOSTS = ['https://web.ifzq.gtimg.cn', 'https://proxy.finance.qq.com/ifzqgtimg', 'https://ifzq.gtimg.cn']
@@ -513,9 +517,9 @@ def _tencent_kline_call(path, param):
             continue
         if payload.get('msg') == 'param error':
             raise ValueError(f'腾讯 K 线参数错误（区间过长或代码不存在）: {param}')
-        if isinstance(payload.get('data'), dict) and payload['data']:
+        if isinstance(payload.get('data'), dict) and param.split(',')[0] in payload['data']:
             return (payload['data'], host)
-        errors.append(f'{host}: 空响应')
+        errors.append(f'{host}: ' + ('返回的不是这只' if payload.get('data') else '空响应'))
         _tencent_host_down_until[host] = time.time() + _TENCENT_HOST_COOLDOWN
     raise RuntimeError('腾讯 K 线三个入口均不可用（可能被限流，稍后重试）: ' + '; '.join(errors))
 
@@ -525,15 +529,16 @@ def tencent_kline(code, period='day', adjust=None, start=None, end=None, count=3
 
     period: day / week / month / m1 / m5 / m15 / m30 / m60
     adjust: None=日周月默认 qfq、分钟默认不复权；可显式传 'qfq' / 'hfq' / ''（不复权）
-    start/end: 仅日周月可用，'YYYY-MM-DD'；给了 start 会自动按段分页（单次最多 640 根）
+    start/end: 仅日周月可用，'YYYY-MM-DD'；给了 start 会自动按段分页（单次最多 640 根）。
+               开始有数据之后、整段一根都没有的区间列在 frame.attrs["windows_without_bars"]（多半是长期停牌或退市，要自己核对）
     count: 不给 start 时取最近 count 根；日周月 ≤ 640，分钟 ≤ 320
     成交量单位：科创板（688/689）是股，其余是手；科创板以外，最近一个交易日的分钟量是整手、下一个交易日才回填成精确股数（见 §1.2 说明）。
-    本接口**没有成交额**，需要成交额用 §1.3 通达信盘后包。
-    不支持北交所：腾讯对北交所只返回最新 1 根日线，区间与分钟线为空（2026-09-20 实测），直接抛 ValueError。
+    日周月带 amount（元，来源精度 100 元；B 股是美元 / 港元）和 turnover_rate_pct（%）；分钟线没有成交额。
+    不支持北交所：腾讯给的北交所成交额和同花顺对不上，直接抛 ValueError。
     """
     period = str(period).lower()
     if get_prefix(code) == 'bj':
-        raise ValueError('腾讯 K 线不支持北交所（只返回最新 1 根日线、分钟线为空）；北交所日线请用 §1.3 tdx_daily_package(date) 按交易日取')
+        raise ValueError('腾讯 K 线不支持北交所（成交额与同花顺对不上、分钟线为空）；北交所日线请用 §1.9 ths_kline(code)，或 §1.3 tdx_daily_package(date) 按交易日取')
     symbol = get_prefix(code) + norm_ticker(code)
     if period in _TENCENT_MINUTES:
         if adjust not in (None, ''):
@@ -582,28 +587,54 @@ def tencent_kline(code, period='day', adjust=None, start=None, end=None, count=3
         if not 1 <= int(count) <= 640:
             raise ValueError('日周月 count 范围 1–640')
         windows = [('', '', int(count))]
-    by_date, used_hosts = ({}, [])
+    by_date, used_hosts, no_bars = ({}, [], [])
     for s, e, n in windows:
-        data, host = _tencent_kline_call('/appstock/app/fqkline/get', f'{symbol},{period},{s},{e},{n},{adjust}')
+        data, host = _tencent_kline_call('/appstock/app/newfqkline/get', f'{symbol},{period},{s},{e},{n},{adjust}')
         if host not in used_hosts:
             used_hosts.append(host)
         node = data.get(symbol)
         key = adjust + period
-        if not isinstance(node, dict) or not isinstance(node.get(key, node.get(period)), list):
+        items = node.get(key, node.get(period)) if isinstance(node, dict) else None
+        if items == {'-1': {'9': '1'}}:
+            items = []
+        if not isinstance(items, list):
             raise RuntimeError(f"腾讯 K 线 {symbol} {s or '最近'}~{e or ''} 的返回里没有 {key} / {period}，格式可能已变")
-        items = node.get(key, node.get(period))
         if key != period and key in node and (not items) and node.get(period):
             raise RuntimeError(f'腾讯 K 线 {symbol} {s}~{e} 的 {key} 为空、{period} 却有数据，不能拿原始价冒充复权价')
+        latest, seen = (max(by_date, default=None), None)
         try:
             for item in items:
-                day = _v39_src_date(item[0])
-                if s and (not s <= day <= e):
+                day = seen = _v39_src_date(item[0])
+                if key != period and key not in node and (len(item) > 6) and item[6]:
+                    raise RuntimeError(f'腾讯 K 线 {symbol} {day} 有除权记录，返回里却没有 {key}，不能拿原始价冒充复权价')
+                if s and day > e:
                     raise RuntimeError(f'腾讯 K 线 {symbol} 请求 {s}~{e} 却返回了 {day}，结果不可信')
+                if s and day < s:
+                    if day >= windows[0][0] and day not in by_date:
+                        raise RuntimeError(f'腾讯 K 线 {symbol} 缺 {day}：这一天在后一段里有、在它自己那一段里没有，结果不完整')
+                    continue
                 if day in by_date:
                     raise RuntimeError(f'腾讯 K 线 {symbol} 日期 {day} 出现两次，结果不可信')
-                by_date[day] = {'date': day, 'open': _v39_req_num(item[1], 'open'), 'high': _v39_req_num(item[3], 'high'), 'low': _v39_req_num(item[4], 'low'), 'close': _v39_req_num(item[2], 'close'), 'volume': _v39_req_num(item[5], 'volume')}
+                by_date[day] = {'date': day, 'open': _v39_req_num(item[1], 'open'), 'high': _v39_req_num(item[3], 'high'), 'low': _v39_req_num(item[4], 'low'), 'close': _v39_req_num(item[2], 'close'), 'volume': _v39_req_num(item[5], 'volume'), 'amount': round(_v39_req_num(item[8], 'amount') * 10000, 2), 'turnover_rate_pct': _v39_num(item[7])}
         except (ValueError, TypeError, IndexError, KeyError) as exc:
             raise RuntimeError(f'腾讯 K 线 {symbol} 行格式改变: {exc}') from exc
+        if s and latest and (max(by_date) == latest):
+            if seen and seen != latest:
+                raise RuntimeError(f'腾讯 K 线 {symbol} 请求 {s}~{e} 只给到 {seen}，比前一段还旧，结果不可信')
+            no_bars.append((s, e))
+    tail = [w for w in no_bars if w[0] > max(by_date)]
+    if tail:
+        data, _ = _tencent_kline_call('/appstock/app/newfqkline/get', f'{symbol},{period},,,640,{adjust}')
+        node = data.get(symbol)
+        items = node.get(adjust + period, node.get(period)) if isinstance(node, dict) else None
+        if not isinstance(items, list) or not items:
+            raise RuntimeError(f'腾讯 K 线 {symbol} {tail[0][0]} 起没有数据，再取一次核对也没取到，结果可能不完整')
+        try:
+            missed = [d for d in (_v39_src_date(item[0]) for item in items) if tail[0][0] <= d <= tail[-1][1]]
+        except (ValueError, TypeError, IndexError, KeyError) as exc:
+            raise RuntimeError(f'腾讯 K 线 {symbol} 行格式改变: {exc}') from exc
+        if missed:
+            raise RuntimeError(f'腾讯 K 线 {symbol} 缺 {missed[0]}：分段取时没有、再取一次有，结果不完整')
     rows = [by_date[k] for k in sorted(by_date)]
     if start:
         rows = [r for r in rows if windows[0][0] <= r['date'] <= windows[-1][1]]
@@ -611,9 +642,10 @@ def tencent_kline(code, period='day', adjust=None, start=None, end=None, count=3
         raise RuntimeError(f'腾讯 K 线 {symbol} {period} 在所给区间内 0 根（未上市/停牌区间/代码有误）')
     if any((min(r['open'], r['high'], r['low'], r['close']) <= 0 for r in rows)):
         raise RuntimeError(f"腾讯 {adjust or '原始'} 价格出现 ≤0（等差复权口径的副作用）；个股请改用 adjust='' 取不复权价，再用 §1.6 sina_adjust_factor + apply_adjust 比例复权；基金长区间请用 hfq")
-    frame = _v39_frame(rows, 'tencent', ' | '.join((h + '/appstock/app/fqkline/get' for h in used_hosts)))
+    frame = _v39_frame(rows, 'tencent', ' | '.join((h + '/appstock/app/newfqkline/get' for h in used_hosts)))
     frame.insert(0, 'code', symbol)
     frame.insert(1, 'adjust', adjust or 'none')
+    frame.attrs['windows_without_bars'] = no_bars
     return frame
 
 # ---- SKILL.md block 8 (in 104 行 → out 86 行) ----
@@ -704,12 +736,16 @@ def tdx_daily_package(date):
         raise RuntimeError(f'通达信盘后包 {url} 无法解压: {type(exc).__name__}: {exc}') from exc
     return _v39_frame(rows, 'tdx', url)
 
-# ---- SKILL.md block 10 (in 125 行 → out 108 行) ----
+# ---- SKILL.md block 10 (in 228 行 → out 194 行) ----
 import re
 import time
-TENCENT_TICK_URL = 'https://stock.gtimg.cn/data/index.php'
+TENCENT_TICK_URL = 'https://web.ifzq.gtimg.cn/appstock/app/dealinfo/getMingxiV2'
 TENCENT_QT_URL = 'https://qt.gtimg.cn/q='
-_TICK_MAX_PAGES = 300
+_TICK_BATCH = 100
+_TICK_OVERLAP = 20
+_TICK_ANCHOR = 5
+_TICK_RETRIES = 5
+_TICK_MAX_CALLS = 400
 _TICK_SESSION_END = '15:00:59'
 
 def _tencent_qt_snapshot(symbol):
@@ -732,34 +768,118 @@ def _tencent_qt_snapshot(symbol):
     after_hours = round(float(after_hours) * 10000.0, 2) if re.fullmatch('\\d+(\\.\\d+)?', after_hours) else None
     return (_v39_src_date(fields[30][:8]), fields[30][8:], _v39_req_num(parts[2], '成交额'), after_hours)
 
-def _tencent_tick_page(symbol, page):
-    """第 page 页逐笔（0 起）→ 记录列表；翻过最后一页时腾讯返回空内容，返回 None。"""
-    response = _v39_http(TENCENT_TICK_URL, params={'appn': 'detail', 'action': 'data', 'c': symbol, 'p': page}, timeout=(5, 15), session=V39_RETRY_SESSION)
-    text = response.content.decode('gbk', 'replace').strip()
-    if not text:
-        return None
-    match = re.fullmatch(f'v_detail_data_{symbol}=\\[(\\d+),"([^"]*)"\\];?', text)
-    if not match or int(match.group(1)) != page:
-        raise RuntimeError(f'腾讯逐笔 {symbol} 第 {page} 页不是预期格式: {text[:80]!r}')
-    if not match.group(2):
-        return None
+def _tencent_tick_batch(symbol, cursor):
+    """序号不超过 cursor 的最近 100 笔（cursor 为 None 取最新的 100 笔）→ (交易日 'YYYY-MM-DD' 或 None, 记录列表，按时间先后)。
+    序号是这一批所在那份明细的编号；一批里序号必须递增、时间不倒退，跳号照实带出，由调用方处理。"""
+    params = {'code': symbol, 'limit': _TICK_BATCH, 'direction': 1}
+    if cursor is not None:
+        params['id'] = cursor
+    payload = _v39_json(_v39_http(TENCENT_TICK_URL, params=params, timeout=(5, 15), session=V39_RETRY_SESSION))
+    if not isinstance(payload, dict) or type(payload.get('code')) is not int or payload['code'] != 0 or (not isinstance(payload.get('data'), dict)):
+        raise RuntimeError(f'腾讯逐笔 {symbol} 返回错误或不是预期格式: {str(payload)[:120]}')
+    data = payload['data']
+    items = data.get('data')
+    if not isinstance(items, list) or not all((isinstance(item, str) for item in items)):
+        raise RuntimeError(f'腾讯逐笔 {symbol} 的 data.data 不是字符串列表，格式可能已变: {str(payload)[:120]}')
     records = []
     try:
-        for item in match.group(2).split('|'):
+        for item in reversed(items):
             seq, clock, price, change, volume, amount, side = item.split('/')
-            if not re.fullmatch('\\d\\d:\\d\\d:\\d\\d', clock) or side not in ('B', 'S', 'M'):
+            if not re.fullmatch('[0-9]+', seq) or not re.fullmatch('([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]', clock) or side not in ('B', 'S', 'M'):
                 raise ValueError(item)
             records.append({'seq': int(seq), 'time': clock, 'price': _v39_req_num(price, 'price'), 'change': _v39_req_num(change, 'change'), 'volume': _v39_req_num(volume, 'volume'), 'amount': _v39_req_num(amount, 'amount'), 'side': side})
     except ValueError as exc:
-        raise RuntimeError(f'腾讯逐笔 {symbol} 第 {page} 页记录格式改变: {exc}') from exc
-    return records
+        raise RuntimeError(f'腾讯逐笔 {symbol} 记录格式改变: {exc}') from exc
+    for a, b in zip(records, records[1:]):
+        if b['seq'] <= a['seq'] or b['time'] < a['time']:
+            raise RuntimeError(f"腾讯逐笔 {symbol} 一批里序号或时间倒退（{a['seq']} {a['time']} → {b['seq']} {b['time']}），结果不可信")
+    if cursor is not None and records and (records[-1]['seq'] > cursor):
+        raise RuntimeError(f"腾讯逐笔 {symbol} 要序号不超过 {cursor} 的明细，却给了 {records[-1]['seq']}，接口可能已变")
+    return (_v39_src_date(data.get('date')) if records else None, records)
+
+def _tick_key(record):
+    return (record['time'], record['price'], record['change'], record['volume'], record['amount'], record['side'])
+
+def _tick_boundary(rows):
+    """rows 里第一个整秒分界 k：rows[k] 是它那一秒的第一笔（前一笔早一秒以上）。全在同一秒里返回 None。"""
+    return next((k for k in range(1, len(rows)) if rows[k]['time'] > rows[k - 1]['time']), None)
+
+def _tick_anchor_end(rows, k):
+    """接头区 rows[k:e] 的结尾 e：从整秒分界 k 起至少 _TICK_ANCHOR 笔，再延到下一个整秒分界（rows[e] 比 rows[e-1] 晚一秒以上）。
+    rows 里凑不出（k 之后的笔数不够，或都挤在一两秒里）返回 None。"""
+    return next((e for e in range(k + _TICK_ANCHOR, len(rows)) if rows[e]['time'] > rows[e - 1]['time']), None)
+
+def _tick_junction(rows, batch):
+    """更早的一批 batch 怎么接到 rows 前面 → (k, j, n)：拼出来是 batch[:j + n] + rows[k + n:]；接不上返回 None，由调用方重取。
+    只在整秒分界处接：rows[k]、batch[j] 都是各自那一秒的第一笔。接头区是从这一秒起的几个整秒、至少 _TICK_ANCHOR 笔，
+    两份在接头区里按序号以外的字段逐笔一模一样，而且 batch 在接头区后面还有更晚一秒的成交（接头区最后一秒在两份里都是完整的）。
+    腾讯几份明细会把一笔成交拆到相邻两个时刻（#66 实测 09:30:12 那笔，另一份拆成 09:30:09 和 09:30:12 两笔），同一秒里几笔的次序也未必一样；
+    分界那一秒在两份里完整相同，就没有哪笔成交被两份分到这个分界的两边，分界之前的成交合计两份一样。
+    rows 在 k 之前那几笔（和 rows[0] 同一秒）换成 batch 那一份的，接头区也用 batch 那一份，下一批的编号上限就只按 batch 这一份的序号算。
+    batch 里第一笔不早于这一秒的位置只有一个，不会接错地方。"""
+    k = _tick_boundary(rows)
+    e = _tick_anchor_end(rows, k) if k is not None else None
+    if e is None:
+        return None
+    n = e - k
+    j = next((i for i, r in enumerate(batch) if r['time'] >= rows[k]['time']), None)
+    if not j or len(batch) <= j + n or batch[j + n]['time'] <= rows[e - 1]['time']:
+        return None
+    if [_tick_key(r) for r in batch[j:j + n]] != [_tick_key(r) for r in rows[k:e]]:
+        return None
+    return (k, j, n)
+
+def _tencent_tick_day(symbol):
+    """从最新一笔往前翻到第 0 笔 → (明细自带的交易日 或 None, 记录列表)。每条记录的 seq 换成本次从 0 起的编号，
+    另加 _gap：与上一笔之间跳过的编号个数（那一份明细本身缺笔），由调用方按连续竞价 / 盘后分别处理。"""
+    day, rows = _tencent_tick_batch(symbol, None)
+    for prev, r in zip(rows, rows[1:]):
+        r['_step'] = r['seq'] - prev['seq']
+    calls = 1
+    edge, edge_seq = (len(rows), None)
+    while rows and rows[0]['seq'] > 0:
+        k = _tick_boundary(rows)
+        e = _tick_anchor_end(rows, k) if k is not None else None
+        if e is None:
+            raise RuntimeError(f"腾讯逐笔 {symbol} 最早一笔（{rows[0]['time']}）的序号是 {rows[0]['seq']}、不是 0，后面几笔凑不出 {_TICK_ANCHOR} 笔以上、按整秒截断的接头区，没法往前接")
+        cursor = (edge_seq if e == edge else rows[e]['seq']) + _TICK_OVERLAP
+        saw_earlier = False
+        for attempt in range(_TICK_RETRIES + 1):
+            if calls >= _TICK_MAX_CALLS:
+                raise RuntimeError(f'腾讯逐笔 {symbol} 请求了 {_TICK_MAX_CALLS} 次仍未取完，格式可能已变')
+            time.sleep(0.1 if attempt == 0 else 0.5)
+            batch_day, batch = _tencent_tick_batch(symbol, cursor)
+            calls += 1
+            if batch and batch_day != day:
+                raise RuntimeError(f'腾讯逐笔 {symbol} 取数期间交易日从 {day} 变成 {batch_day}，请重试')
+            earlier = bool(batch) and (batch[0]['time'] < rows[0]['time'] or (batch[0]['seq'] == 0 and batch[0]['time'] == rows[0]['time']))
+            saw_earlier = saw_earlier or earlier
+            junction = _tick_junction(rows, batch) if earlier else None
+            if junction:
+                break
+        else:
+            if not saw_earlier:
+                raise RuntimeError(f"腾讯逐笔 {symbol} 最早一笔（{rows[0]['time']}）的序号是 {rows[0]['seq']}、不是 0，重取 {_TICK_RETRIES} 次也没有更早的明细，前面缺了，稍后重试")
+            raise RuntimeError(f"腾讯逐笔 {symbol} 在 {rows[0]['time']} 之前接不上（重取 {_TICK_RETRIES} 次，腾讯几份明细这一段分笔不同），稍后重试")
+        k, j, n = junction
+        newer = batch[:j + n]
+        for prev, r in zip(newer, newer[1:]):
+            r['_step'] = r['seq'] - prev['seq']
+        edge, edge_seq = (j + n, batch[j + n]['seq'])
+        rows = newer + rows[k + n:]
+    for i, r in enumerate(rows):
+        step = r.pop('_step', 1)
+        r['_gap'] = step - 1
+        r['seq'] = rows[i - 1]['seq'] + step if i else 0
+    return (day, rows)
 
 @_v39_contract
 def tencent_ticks(code):
     """腾讯逐笔成交（分笔）— 最近一个交易日的全部成交明细，沪深个股与 ETF。
 
-    一行一笔：date / code / time / seq（腾讯序号）/ price / change（较上一笔）/ volume（手）/ amount（元）/
+    一行一笔：date / code / time / seq（本次从 0 起的序号）/ price / change（较上一笔）/ volume（手）/ amount（元）/
     side（B 主动买 · S 主动卖 · M 中性）。约 3 秒一笔的分笔，不是 Level-2 逐笔。
+    腾讯后台有几份明细、分笔略有不同，在整秒分界处按内容接头拼成一份，所以两次调用的笔数可能差几笔（#66）。
     北交所、指数、代码不存在、当日没有成交抛 ValueError。收盘后调用会用行情快照的当日成交额核对连续竞价段，
     对不上抛 RuntimeError；盘后定价段腾讯偶尔缺几笔：中间缺的序号在 frame.attrs["missing_seq"]，
     15:31 以后再用快照的盘后成交额核对，结果在 frame.attrs["complete"]（True 对上 / False 有缺 / None 没法核对；
@@ -774,32 +894,30 @@ def tencent_ticks(code):
     day, clock, amount_before, after_hours_before = _tencent_qt_snapshot(symbol)
     if amount_before == 0:
         raise ValueError(f'{symbol} 在 {day} 没有成交（停牌、尚未开盘或集合竞价未撮合）')
-    rows, missing = ([], [])
-    for page in range(_TICK_MAX_PAGES):
-        records = _tencent_tick_page(symbol, page)
-        if records is None:
-            break
-        for r in records:
-            expected = rows[-1]['seq'] + 1 if rows else 0
-            if r['seq'] < expected or (rows and r['time'] < rows[-1]['time']):
-                raise RuntimeError(f"腾讯逐笔 {symbol} 序号或时间倒退（第 {page} 页 {r['seq']} {r['time']}），结果不可信")
-            if r['seq'] > expected:
-                if r['time'] <= _TICK_SESSION_END:
-                    raise RuntimeError(f"腾讯逐笔 {symbol} 缺序号 {expected}–{r['seq'] - 1}（{r['time']} 之前，第 {page} 页），腾讯该页缓存不完整，稍后重试")
-                missing.extend(range(expected, r['seq']))
-            rows.append(r)
-        time.sleep(0.1)
-    else:
-        raise RuntimeError(f'腾讯逐笔 {symbol} 翻到第 {_TICK_MAX_PAGES} 页仍未结束，格式可能已变')
+    tick_day, rows = _tencent_tick_day(symbol)
     if not rows:
         if clock < '092500':
             raise ValueError(f'{symbol} 集合竞价尚未撮合（{clock}），还没有逐笔')
         raise RuntimeError(f'{symbol} 在 {day} 成交 {amount_before:.0f} 元，腾讯逐笔却为空：开盘前腾讯可能已清空上一交易日的明细，否则是接口变了')
+    if tick_day != day:
+        raise RuntimeError(f'腾讯逐笔 {symbol} 的交易日是 {tick_day}，行情快照是 {day}，稍后重试')
+    missing = []
+    for prev, r in zip(rows, rows[1:]):
+        if r['time'] < prev['time']:
+            raise RuntimeError(f"腾讯逐笔 {symbol} 接头处时间倒退（{prev['time']} → {r['time']}），结果不可信")
+        if r['_gap']:
+            if r['time'] <= _TICK_SESSION_END:
+                raise RuntimeError(f"腾讯逐笔 {symbol} 缺序号 {prev['seq'] + 1}–{r['seq'] - 1}（{r['time']} 之前），腾讯明细不完整，稍后重试")
+            missing.extend(range(prev['seq'] + 1, r['seq']))
+    for r in rows:
+        del r['_gap']
     day_after, clock_after, amount_after, after_hours_after = _tencent_qt_snapshot(symbol)
     if day_after != day:
         raise RuntimeError(f'取数期间交易日从 {day} 变成 {day_after}，请重试')
-    session = sum((r['amount'] for r in rows if r['time'] <= _TICK_SESSION_END))
-    if amount_after == amount_before and abs(session - amount_before) > amount_before * 0.001 + 1000:
+    session_amounts = [r['amount'] for r in rows if r['time'] <= _TICK_SESSION_END]
+    session = sum(session_amounts)
+    tolerance = min(len(session_amounts) + 1, amount_before * 0.001 + 1000)
+    if amount_after == amount_before and abs(session - amount_before) > tolerance:
         raise RuntimeError(f'腾讯逐笔 {symbol} 连续竞价段成交额 {session:.0f} 元，与行情快照 {amount_before:.0f} 元对不上，逐笔可能不全')
     after_hours = [r['amount'] for r in rows if r['time'] > _TICK_SESSION_END]
     complete = None
@@ -807,7 +925,7 @@ def tencent_ticks(code):
         complete = False
     elif amount_after == amount_before and after_hours_before is not None and (after_hours_after == after_hours_before) and (clock >= '153100'):
         complete = abs(sum(after_hours) - after_hours_before) <= len(after_hours) + 1
-    frame = _v39_frame(rows, 'tencent', f'{TENCENT_TICK_URL}?appn=detail&action=data&c={symbol}', ['time', 'seq', 'price', 'change', 'volume', 'amount', 'side'])
+    frame = _v39_frame(rows, 'tencent', f'{TENCENT_TICK_URL}?code={symbol}', ['time', 'seq', 'price', 'change', 'volume', 'amount', 'side'])
     frame.insert(0, 'date', day)
     frame.insert(1, 'code', symbol)
     frame.attrs['missing_seq'] = missing
@@ -952,7 +1070,169 @@ bars = [{'date': '2015-01-05', 'close': 202.52}]
 # ---- SKILL.md block 14 (in 28 行 → out 1 行) ----
 from mootdx.quotes import Quotes
 
-# ---- SKILL.md block 15 (in 75 行 → out 53 行) ----
+# ---- SKILL.md block 15 (in 76 行 → out 61 行) ----
+TENCENT_RANK_BASE = 'https://proxy.finance.qq.com/cgi/cgi-bin/rank'
+TENCENT_SNAPSHOT_BOARDS = {'all': ('aStock', None), 'kcb': ('aStock', 'GP-A-KCB'), 'cyb': ('aStock', 'GP-A-CYB'), 'bj': ('bjs', None)}
+_TENCENT_SNAPSHOT_NUMS = {'price': 'zxj', 'change': 'zd', 'change_pct': 'zdf', 'volume_lot': 'volume', 'amount_wan': 'turnover', 'turnover_pct': 'hsl', 'volume_ratio': 'lb', 'amplitude_pct': 'zf', 'pe_ttm': 'pe_ttm', 'pb': 'pn', 'mcap_yi': 'zsz', 'float_mcap_yi': 'ltsz', 'main_net_wan': 'zljlr', 'chg_5d_pct': 'zdf_d5', 'chg_10d_pct': 'zdf_d10', 'chg_20d_pct': 'zdf_d20', 'chg_60d_pct': 'zdf_d60', 'chg_52w_pct': 'zdf_w52', 'chg_ytd_pct': 'zdf_y'}
+
+def _tencent_rank_page(path, params, what):
+    """腾讯榜单的一页：返回 (总数, 行列表)。"""
+    response = _v39_http(f'{TENCENT_RANK_BASE}/{path}', params=params, headers={'Referer': 'https://stockapp.finance.qq.com/'}, timeout=(8, 20), session=V39_RETRY_SESSION)
+    payload = _v39_json(response)
+    data = payload.get('data') if isinstance(payload, dict) else None
+    if not isinstance(data, dict) or payload.get('code') != 0:
+        raise RuntimeError(f'腾讯{what}返回错误: {str(payload)[:160]}')
+    return (_v39_count(data.get('total'), f'腾讯{what}总数'), _v39_rows(data.get('rank_list'), f'腾讯{what}'))
+
+def _tencent_rank_all(path, params, size, what):
+    """翻完一整张榜单 → {代码: 行}。来源只能按价格这类会变的列排序，盘中名次会挪动，所以相邻两页重叠五分之一、按代码去重；
+    每一遍单独算，只有一遍之内就取齐（条数 = 来源总数，且总数中途没变）才算数，最多扫 4 遍。拿不齐抛 RuntimeError。"""
+    for _ in range(4):
+        found, total, offset = ({}, None, 0)
+        while total is None or offset < total:
+            count, batch = _tencent_rank_page(path, {**params, 'direct': 'down', 'offset': offset, 'count': size}, what)
+            if count == 0:
+                raise RuntimeError(f'腾讯{what}返回 0 条')
+            if not batch or (total is not None and count != total):
+                break
+            total = count
+            found.update({rec['code']: rec for rec in batch})
+            offset += len(batch) if offset + len(batch) >= total else max(1, len(batch) * 4 // 5)
+        else:
+            if len(found) == total:
+                return found
+    raise RuntimeError(f'腾讯{what}扫了 4 遍仍不完整（来源总数 {total}，拿到 {len(found)} 条），请稍后再试')
+
+@_v39_contract
+def market_snapshot(board='all'):
+    """全市场实时快照（腾讯）：一次拿全沪深北 A 股的价、涨跌幅、估值、市值、换手、主力净流入。
+
+    board: 'all' 沪深北全部 A 股 / 'kcb' 科创板 / 'cyb' 创业板 / 'bj' 北交所。
+    单位：volume_lot 是手（所有板块统一 1 手 = 100 股，科创板也已折成手），amount_wan / main_net_wan 是万元，
+    mcap_yi / float_mcap_yi 是亿元，*_pct 是百分数。suspended=True 为停牌。北交所没有主力净流入（None）。
+    盘中按价格排序翻页时名次会变，同一只可能出现两次、另一只被挤掉；本函数让相邻两页重叠、按代码去重，
+    一遍之内取齐了才返回，不拿上一遍的旧价补缺，所以各行的取价时刻最多差十来秒。
+    """
+    if board not in TENCENT_SNAPSHOT_BOARDS:
+        raise ValueError('board 只能是 ' + ' / '.join(TENCENT_SNAPSHOT_BOARDS))
+    source_board, only = TENCENT_SNAPSHOT_BOARDS[board]
+    found = _tencent_rank_all('hs/getBoardRankList', {'_appver': '11.17.0', 'board_code': source_board, 'sort_type': 'price'}, 200, '全市场榜单')
+    rows = []
+    for symbol in sorted(found):
+        rec = found[symbol]
+        if only and rec['stock_type'] != only:
+            continue
+        if not re.fullmatch('(sh|sz|bj)[0-9]{6}', symbol):
+            raise RuntimeError(f'腾讯全市场榜单出现无法识别的代码 {symbol!r}')
+        row = {'code': symbol, 'name': str(rec['name']).strip(), 'suspended': rec['state'] == 'S'}
+        row.update({dest: _v39_num(rec[src]) for dest, src in _TENCENT_SNAPSHOT_NUMS.items()})
+        if symbol.startswith('bj'):
+            row['main_net_wan'] = None
+        rows.append(row)
+    if not rows:
+        raise RuntimeError(f'腾讯全市场榜单里没有 {board} 的股票，来源分类可能已变')
+    return _v39_frame(rows, 'tencent', TENCENT_RANK_BASE + '/hs/getBoardRankList')
+
+# ---- SKILL.md block 17 (in 113 行 → out 97 行) ----
+import json
+import time
+from datetime import datetime, timedelta, timezone
+THS_KLINE_URL = 'https://quota-h.10jqka.com.cn/fuyao/common_hq_aggr/quote/v1/single_kline'
+_THS_PERIODS = {'day': 'day_1', 'week': 'week_1', 'month': 'month_1', 'm1': 'min_1', 'm5': 'min_5', 'm15': 'min_15', 'm30': 'min_30', 'm60': 'min_60'}
+_THS_ADJUST = {'': 'actual', 'qfq': 'forward', 'hfq': 'backward'}
+_BEIJING = timezone(timedelta(hours=8))
+
+def _ths_symbol(code):
+    """任意受支持写法 → (同花顺代码, 市场号, 带前缀的代码)。市场号按 2026-12-14 逐类实测。"""
+    digits, market = (norm_ticker(code), get_prefix(code))
+    if market == 'bj':
+        return (digits, '151', 'bj' + digits)
+    if market == 'sh':
+        if digits.startswith('000'):
+            return (('1A' if digits in ('000001', '000002', '000003') else '1B') + digits[2:], '16', 'sh' + digits)
+        if digits.startswith('5'):
+            return (digits, '20', 'sh' + digits)
+        return (digits, '18' if digits.startswith('900') else '17', 'sh' + digits)
+    if digits.startswith('399'):
+        return (digits, '32', 'sz' + digits)
+    if digits.startswith(('15', '16', '18')):
+        return (digits, '36', 'sz' + digits)
+    if digits.startswith('12'):
+        return (digits, '35', 'sz' + digits)
+    if digits.startswith('11'):
+        return (digits, '19', 'sh' + digits)
+    return (digits, '34' if digits.startswith('200') else '33', 'sz' + digits)
+
+@_v39_contract
+def ths_kline(code, period='day', adjust='', start=None, end=None):
+    """同花顺 K 线：沪深北个股、ETF / LOF、可转债、沪深指数；日 / 周 / 月全历史 + 1~60 分钟。带成交额。
+
+    period: day / week / month（全历史）；m1（近两个月）/ m5 / m15 / m30 / m60（约近 10 个月）。
+            分钟线要更早的：来源几台服务器存的深度不同，有时给得到（实测到过 2024-01）、有时只给近 10 个月还不报错；
+            第一根晚于 start 时，本函数会再取一次日线核对：那几天其实有成交就抛 ValueError 并写明这次最早到哪天，可以重试几次；
+            没有成交（放假、还没上市、停牌）就照常返回
+    adjust: ''（不复权，默认）/ 'qfq' / 'hfq'；分钟线和指数只能用 ''
+    start / end: 'YYYY-MM-DD'，不给 start 取来源有的全部
+    volume 一律是股（基金是份、可转债是张的来源原始计数），amount 是元——不用区分科创板。
+    前复权和腾讯一样是等差口径，高分红老股早年会被减成负数：区间里出现 ≤0 的价格直接抛 RuntimeError，
+    长区间请取不复权、再用 §1.6 的因子按比例复权。
+    """
+    period = str(period).lower()
+    if period not in _THS_PERIODS:
+        raise ValueError('period 只能是 ' + ' / '.join(_THS_PERIODS))
+    if adjust not in _THS_ADJUST:
+        raise ValueError("adjust 只能是 '' / 'qfq' / 'hfq'")
+    ths_code, market, symbol = _ths_symbol(code)
+    is_minute = period.startswith('m') and period != 'month'
+    if adjust and (is_minute or market in ('16', '32')):
+        raise ValueError('分钟线和指数没有复权价，adjust 请留空')
+    first = datetime.strptime(_v39_date(start), '%Y-%m-%d').replace(tzinfo=_BEIJING) if start else None
+    last = (datetime.strptime(_v39_date(end), '%Y-%m-%d').replace(tzinfo=_BEIJING) if end else datetime.now(_BEIJING).replace(hour=0, minute=0, second=0, microsecond=0)) + timedelta(days=1)
+    if first and first >= last:
+        raise ValueError('start 不能晚于 end')
+    body = {'code_list': [{'codes': [ths_code], 'market': market}], 'data_fields': ['1', '7', '8', '9', '11', '13', '19'], 'trade_class': 'intraday', 'time_period': _THS_PERIODS[period], 'trade_date': -1, 'begin_time': int(first.timestamp() * 1000) if first else 0, 'end_time': int(last.timestamp() * 1000) - 1, 'adjust_type': _THS_ADJUST[adjust]}
+    response = _v39_http(THS_KLINE_URL, data=json.dumps(body), method='POST', timeout=(8, 40), headers={'Content-Type': 'application/json', 'Referer': 'https://stock.10jqka.com.cn/'})
+    payload = _v39_json(response)
+    if not isinstance(payload, dict) or payload.get('status_code') != 0 or (not isinstance(payload.get('data'), dict)):
+        raise RuntimeError(f'同花顺 K 线返回错误: {str(payload)[:160]}')
+    series = _v39_rows(payload['data'].get('quote_data'), '同花顺 K 线 quote_data')
+    bars = series[0].get('value') if series else None
+    if bars and (str(series[0].get('code')), str(series[0].get('market'))) != (ths_code, market):
+        raise RuntimeError(f"同花顺返回的是 {series[0].get('market')}:{series[0].get('code')}，不是请求的 {market}:{ths_code}")
+    if bars and series[0].get('data_fields') != body['data_fields']:
+        raise RuntimeError(f"同花顺 K 线的列变了: {series[0].get('data_fields')}")
+    if not bars:
+        raise ValueError(f'同花顺没有 {symbol} 在所给区间的 {period} K 线（代码不存在 / 未上市 / 停牌区间 / 超出可取深度）')
+    rows, previous = ([], None)
+    for bar in bars:
+        if not isinstance(bar, list) or len(bar) != 7:
+            raise RuntimeError(f'同花顺 K 线行格式改变: {str(bar)[:120]}')
+        stamp = datetime.fromtimestamp(_v39_req_num(bar[0], 'time') / 1000, _BEIJING)
+        if previous is not None and stamp <= previous:
+            raise RuntimeError(f'同花顺 K 线 {symbol} 时间没有递增（{stamp}），结果不可信')
+        previous = stamp
+        if not (first is None or stamp >= first) or stamp >= last:
+            continue
+        rows.append({'datetime' if is_minute else 'date': stamp.strftime('%Y-%m-%d %H:%M' if is_minute else '%Y-%m-%d'), **{name: _v39_req_num(value, name) for name, value in zip(('open', 'high', 'low', 'close', 'volume'), bar[1:6])}, 'amount': _v39_num(bar[6])})
+    if not rows:
+        raise ValueError(f'同花顺没有 {symbol} 在所给区间的 {period} K 线')
+    if is_minute and first and (rows[0]['datetime'][:10] > first.strftime('%Y-%m-%d')):
+        begin = datetime.strptime(rows[0]['datetime'][:10], '%Y-%m-%d')
+        try:
+            daily = ths_kline(code, start=first.strftime('%Y-%m-%d'), end=(begin - timedelta(days=1)).strftime('%Y-%m-%d'))
+            missed = list(daily.loc[daily['volume'] > 0, 'date'])
+        except ValueError:
+            missed = []
+        if missed:
+            raise ValueError(f'同花顺 {symbol} 的 {period} 线这次最早只给到 {begin:%Y-%m-%d}，但 {missed[0]} 起就有成交（超出来源深度）；来源各服务器深度不同，可以重试几次，或把 start 改到这天之后')
+    if any((min(r['open'], r['high'], r['low'], r['close']) <= 0 for r in rows)):
+        raise RuntimeError("同花顺价格出现 ≤0（等差复权口径的副作用）；请改用 adjust='' 再按 §1.6 比例因子复权")
+    frame = _v39_frame(rows, 'ths', THS_KLINE_URL)
+    frame.insert(0, 'code', symbol)
+    frame.insert(1, 'adjust', adjust or 'none')
+    return frame
+
+# ---- SKILL.md block 19 (in 75 行 → out 53 行) ----
 import requests
 import re
 import time
@@ -1007,7 +1287,7 @@ def download_pdf(record: dict, target_dir: str='./reports') -> Optional[str]:
         return str(target)
     return None
 
-# ---- SKILL.md block 16 (in 42 行 → out 21 行) ----
+# ---- SKILL.md block 20 (in 42 行 → out 21 行) ----
 from datetime import date, timedelta
 
 def eastmoney_industry_reports(industry_code: str='*', max_pages: int=5, begin: str='') -> list[dict]:
@@ -1030,7 +1310,7 @@ def eastmoney_industry_reports(industry_code: str='*', max_pages: int=5, begin: 
             break
     return all_records
 
-# ---- SKILL.md block 17 (in 34 行 → out 23 行) ----
+# ---- SKILL.md block 21 (in 34 行 → out 23 行) ----
 import requests
 import pandas as pd
 from io import StringIO
@@ -1055,7 +1335,7 @@ def ths_eps_forecast(code: str) -> pd.DataFrame:
             return df
     return dfs[0] if dfs else pd.DataFrame()
 
-# ---- SKILL.md block 18 (in 94 行 → out 51 行) ----
+# ---- SKILL.md block 22 (in 94 行 → out 51 行) ----
 import os
 import json
 import secrets
@@ -1108,7 +1388,7 @@ def dedup_articles(articles: list[dict]) -> list[dict]:
             best[uid] = a
     return sorted(best.values(), key=lambda x: x.get('publish_date', ''), reverse=True)
 
-# ---- SKILL.md block 19 (in 75 行 → out 54 行) ----
+# ---- SKILL.md block 23 (in 75 行 → out 54 行) ----
 import re
 import time
 import html as _html
@@ -1164,7 +1444,7 @@ def sina_research_reports(code=None, page=1):
         raise RuntimeError(f'新浪研报表格有 {numbered} 行带序号、解析出 {len(rows)} 条，行结构可能已变')
     return _v39_frame(rows, 'sina', response.url, ['date', 'title', 'type', 'org', 'author', 'report_id', 'url'])
 
-# ---- SKILL.md block 21 (in 51 行 → out 27 行) ----
+# ---- SKILL.md block 25 (in 51 行 → out 27 行) ----
 import requests
 import pandas as pd
 
@@ -1193,7 +1473,7 @@ def ths_hot_reason(date: str=None) -> pd.DataFrame:
     df = df.rename(columns=rename_map)
     return df
 
-# ---- SKILL.md block 22 (in 78 行 → out 48 行) ----
+# ---- SKILL.md block 26 (in 78 行 → out 48 行) ----
 import requests
 import pandas as pd
 from pathlib import Path
@@ -1243,7 +1523,7 @@ def _load_northbound_history(n: int=20) -> pd.DataFrame:
     df = pd.read_csv(path)
     return df.tail(n)
 
-# ---- SKILL.md block 23 (in 44 行 → out 21 行) ----
+# ---- SKILL.md block 27 (in 44 行 → out 21 行) ----
 def eastmoney_concept_blocks(code: str) -> dict:
     """
     个股所属板块/概念归属（东财 slist，一次请求拿全，已内置限流）。
@@ -1266,7 +1546,7 @@ def eastmoney_concept_blocks(code: str) -> dict:
         boards.append({'name': it.get('f14', ''), 'code': it.get('f12', ''), 'change_pct': it.get('f3', ''), 'lead_stock': it.get('f128', '')})
     return {'total': len(boards), 'boards': boards, 'concept_tags': [b['name'] for b in boards]}
 
-# ---- SKILL.md block 24 (in 59 行 → out 25 行) ----
+# ---- SKILL.md block 28 (in 59 行 → out 25 行) ----
 import requests
 
 def eastmoney_fund_flow_minute(code: str) -> list[dict]:
@@ -1293,7 +1573,7 @@ def eastmoney_fund_flow_minute(code: str) -> list[dict]:
             rows.append({'time': parts[0], 'main_net': float(parts[1]), 'small_net': float(parts[2]), 'mid_net': float(parts[3]), 'large_net': float(parts[4]), 'super_net': float(parts[5])})
     return rows
 
-# ---- SKILL.md block 25 (in 92 行 → out 39 行) ----
+# ---- SKILL.md block 29 (in 92 行 → out 39 行) ----
 import requests
 from datetime import datetime, timedelta
 
@@ -1334,7 +1614,7 @@ def dragon_tiger_board(code: str, trade_date: str, look_back: int=30) -> dict:
     institution['net_amt'] = round(institution['buy_amt'] - institution['sell_amt'], 1)
     return {'records': records, 'seats': seats, 'institution': institution}
 
-# ---- SKILL.md block 26 (in 55 行 → out 18 行) ----
+# ---- SKILL.md block 30 (in 55 行 → out 18 行) ----
 from datetime import datetime, timedelta
 
 def lockup_expiry(code: str, trade_date: str, forward_days: int=90) -> dict:
@@ -1354,7 +1634,7 @@ def lockup_expiry(code: str, trade_date: str, forward_days: int=90) -> dict:
         upcoming.append({'date': str(row.get('FREE_DATE', ''))[:10], 'type': row.get('FREE_SHARES_TYPE', ''), 'shares': row.get('FREE_SHARES', 0), 'able_shares': row.get('ABLE_FREE_SHARES', 0), 'ratio': row.get('FREE_RATIO', 0)})
     return {'history': history, 'upcoming': upcoming}
 
-# ---- SKILL.md block 27 (in 50 行 → out 19 行) ----
+# ---- SKILL.md block 31 (in 50 行 → out 19 行) ----
 import requests
 
 def industry_comparison(top_n: int=20) -> dict:
@@ -1375,7 +1655,7 @@ def industry_comparison(top_n: int=20) -> dict:
         rows.append({'rank': i + 1, 'name': item.get('f14', ''), 'change_pct': item.get('f3', 0), 'code': item.get('f12', ''), 'up_count': item.get('f104', 0), 'down_count': item.get('f105', 0), 'leader': item.get('f140', ''), 'leader_change': item.get('f136', 0)})
     return {'top': rows[:top_n], 'bottom': rows[-top_n:], 'total': len(rows)}
 
-# ---- SKILL.md block 28 (in 100 行 → out 52 行) ----
+# ---- SKILL.md block 32 (in 100 行 → out 52 行) ----
 import requests
 _BOARD_FS = {'industry': 'm:90+t:2', 'concept': 'm:90+t:3', 'region': 'm:90+t:1'}
 _BOARD_PERIOD = {'today': ('f62', 'f62', 'f184', 'f3', 'f204'), '5d': ('f164', 'f164', 'f165', 'f109', 'f257'), '10d': ('f174', 'f174', 'f175', 'f160', None)}
@@ -1429,7 +1709,7 @@ def board_fund_flow(board_type: str='industry', period: str='today', top_n: int=
         rows.append(row)
     return {'board_type': board_type, 'period': period, 'total': total, 'rows': rows[:top_n]}
 
-# ---- SKILL.md block 29 (in 52 行 → out 23 行) ----
+# ---- SKILL.md block 33 (in 52 行 → out 23 行) ----
 from datetime import datetime
 
 def daily_dragon_tiger(trade_date: str=None, min_net_buy: float=None) -> dict:
@@ -1454,12 +1734,12 @@ def daily_dragon_tiger(trade_date: str=None, min_net_buy: float=None) -> dict:
         stocks.append({'code': row.get('SECURITY_CODE', ''), 'name': row.get('SECURITY_NAME_ABBR', ''), 'reason': row.get('EXPLANATION', ''), 'close': row.get('CLOSE_PRICE') or 0, 'change_pct': round(float(row.get('CHANGE_RATE') or 0), 2), 'net_buy_wan': round(net_buy, 1), 'buy_wan': round((row.get('BILLBOARD_BUY_AMT') or 0) / 10000, 1), 'sell_wan': round((row.get('BILLBOARD_SELL_AMT') or 0) / 10000, 1), 'turnover_pct': round(float(row.get('TURNOVERRATE') or 0), 2)})
     return {'date': actual_date, 'total_records': len(stocks), 'stocks': stocks}
 
-# ---- SKILL.md block 30 (in 27 行 → out 3 行) ----
+# ---- SKILL.md block 34 (in 27 行 → out 3 行) ----
 from collections import Counter
 all_tags = []
 cnt = Counter(all_tags)
 
-# ---- SKILL.md block 31 (in 30 行 → out 10 行) ----
+# ---- SKILL.md block 35 (in 30 行 → out 10 行) ----
 def margin_trading(code: str, page_size: int=30) -> list[dict]:
     """
     融资融券明细（日级）。
@@ -1471,7 +1751,7 @@ def margin_trading(code: str, page_size: int=30) -> list[dict]:
         rows.append({'date': str(row.get('DATE', ''))[:10], 'rzye': row.get('RZYE', 0), 'rzmre': row.get('RZMRE', 0), 'rzche': row.get('RZCHE', 0), 'rqye': row.get('RQYE', 0), 'rqmcl': row.get('RQMCL', 0), 'rqchl': row.get('RQCHL', 0), 'rzrqye': row.get('RZRQYE', 0)})
     return rows
 
-# ---- SKILL.md block 32 (in 33 行 → out 13 行) ----
+# ---- SKILL.md block 36 (in 33 行 → out 13 行) ----
 def block_trade(code: str, page_size: int=20) -> list[dict]:
     """
     大宗交易记录。
@@ -1486,7 +1766,7 @@ def block_trade(code: str, page_size: int=20) -> list[dict]:
         rows.append({'date': str(row.get('TRADE_DATE', ''))[:10], 'price': deal_price, 'close': close, 'premium_pct': round(premium, 2), 'vol': row.get('DEAL_VOLUME', 0), 'amount': row.get('DEAL_AMT', 0), 'buyer': row.get('BUYER_NAME', ''), 'seller': row.get('SELLER_NAME', '')})
     return rows
 
-# ---- SKILL.md block 33 (in 28 行 → out 10 行) ----
+# ---- SKILL.md block 37 (in 28 行 → out 10 行) ----
 def holder_num_change(code: str, page_size: int=10) -> list[dict]:
     """
     股东户数变化（季度级）。
@@ -1498,7 +1778,7 @@ def holder_num_change(code: str, page_size: int=10) -> list[dict]:
         rows.append({'date': str(row.get('END_DATE', ''))[:10], 'holder_num': row.get('HOLDER_NUM', 0), 'change_num': row.get('HOLDER_NUM_CHANGE', 0), 'change_ratio': row.get('HOLDER_NUM_RATIO', 0), 'avg_shares': row.get('AVG_FREE_SHARES', 0)})
     return rows
 
-# ---- SKILL.md block 34 (in 27 行 → out 10 行) ----
+# ---- SKILL.md block 38 (in 27 行 → out 10 行) ----
 def dividend_history(code: str, page_size: int=20) -> list[dict]:
     """
     分红送转历史。
@@ -1510,7 +1790,7 @@ def dividend_history(code: str, page_size: int=20) -> list[dict]:
         rows.append({'date': str(row.get('EX_DIVIDEND_DATE', ''))[:10], 'bonus_rmb': row.get('PRETAX_BONUS_RMB', 0), 'transfer_ratio': row.get('TRANSFER_RATIO', 0), 'bonus_ratio': row.get('BONUS_RATIO', 0), 'plan': row.get('ASSIGN_PROGRESS', '')})
     return rows
 
-# ---- SKILL.md block 35 (in 53 行 → out 25 行) ----
+# ---- SKILL.md block 39 (in 53 行 → out 25 行) ----
 import requests
 
 def stock_fund_flow_120d(code: str) -> list[dict]:
@@ -1537,7 +1817,7 @@ def stock_fund_flow_120d(code: str) -> list[dict]:
             rows.append({'date': parts[0], 'main_net': float(parts[1]) if parts[1] != '-' else 0, 'small_net': float(parts[2]) if parts[2] != '-' else 0, 'mid_net': float(parts[3]) if parts[3] != '-' else 0, 'large_net': float(parts[4]) if parts[4] != '-' else 0, 'super_net': float(parts[5]) if parts[5] != '-' else 0})
     return rows
 
-# ---- SKILL.md block 36 (in 122 行 → out 72 行) ----
+# ---- SKILL.md block 40 (in 122 行 → out 72 行) ----
 import numpy as np
 import pandas as pd
 
@@ -1611,7 +1891,7 @@ def chip_distribution(df: pd.DataFrame, grid_size: int=300, decay: float=1.0) ->
     return {'price': price, 'profit_ratio': float(chips[grid <= price].sum()), 'avg_cost': float((grid * chips).sum()), 'cost_90': (p05, p95), 'cost_70': (p15, p85), 'concentration_90': float((p95 - p05) / (p95 + p05)) if p95 + p05 else None, 'concentration_70': float((p85 - p15) / (p85 + p15)) if p85 + p15 else None, 'peak_price': float(grid[peak_i]), 'histogram': [(float(pp), float(cc)) for pp, cc in zip(grid, chips) if cc > 1e-06]}
 import baostock as bs
 
-# ---- SKILL.md block 37 (in 112 行 → out 87 行) ----
+# ---- SKILL.md block 41 (in 112 行 → out 87 行) ----
 import re
 import time
 SSE_ETF_SHARES_URL = 'https://query.sse.com.cn/commonQuery.do'
@@ -1700,7 +1980,67 @@ def etf_shares(date, exchange='SH'):
         raise RuntimeError('ETF 份额数据代码重复，不能当成完整快照')
     return frame
 
-# ---- SKILL.md block 39 (in 49 行 → out 23 行) ----
+# ---- SKILL.md block 43 (in 77 行 → out 58 行) ----
+import xml.etree.ElementTree as ElementTree
+from datetime import datetime, timedelta, timezone
+_PCF_FLAGS = {'0': '禁止现金替代', '1': '允许现金替代', '2': '必须现金替代'}
+
+def _pcf_fields(node):
+    """XML 节点的直接子元素 → {去掉命名空间的标签: 文本}。"""
+    return {child.tag.split('}')[-1]: (child.text or '').strip() for child in node}
+
+@_v39_contract
+def etf_pcf(code, date=None):
+    """ETF 申购赎回清单（PCF，交易所官方）：一篮子成分、数量、现金替代标志，加最小申赎单位和上一日净值。
+
+    沪市 ETF 只有当前这一份（date 给了就核对，对不上抛 ValueError）；深市按交易日存档，实测 2023-01 起可取。
+    每行一只成分；creation_unit / nav / nav_per_cu / estimated_cash 是整只 ETF 的值，每行重复。nav 是上一交易日的单位净值。
+    申购和赎回分开给：premium_ratio 申购溢价比例、discount_ratio 赎回折价比例；creation_cash 申购替代金额、
+    redemption_cash 赎回替代金额（元，深市这两个数常不一样；沪市来源只有一个「替代金额」，两列填同一个数）。
+    is_cash_row=True 是「申赎现金」占位行（代表用现金代替的那部分成分，深市代码写 159900），不是证券，算持仓时去掉。
+    """
+    digits, exchange = (norm_ticker(code), get_prefix(code))
+    if not digits.startswith(('5', '15', '16')):
+        raise ValueError(f'{code!r} 不是沪深 ETF 代码（沪 5 开头、深 15 / 16 开头）')
+    want = _v39_date(date).replace('-', '') if date else None
+    if exchange == 'sh':
+        url = 'https://query.sse.com.cn/etfDownload/downloadETF2Bulletin.do'
+        response = _v39_http(url, params={'fundCode': digits}, headers={'Referer': 'https://www.sse.com.cn/'})
+        names = {'code': 'InstrumentID', 'name': 'InstrumentName', 'quantity': 'Quantity', 'flag': 'SubstitutionFlag', 'premium': 'CreationPremiumRate', 'discount': 'RedemptionDiscountRate', 'creation': 'SubstitutionCashAmount', 'redemption': 'SubstitutionCashAmount'}
+        id_field, cash_field, count_field = ('FundInstrumentID', 'EstimatedCashComponent', 'RecordNumber')
+    else:
+        day = want or datetime.now(timezone(timedelta(hours=8))).strftime('%Y%m%d')
+        url = f'https://reportdocs.static.szse.cn/files/text/ETFDown/pcf_{digits}_{day}.xml'
+        response = _v39_http(url, headers={'Referer': 'https://www.szse.cn/'}, allow_status=(404,))
+        if response.status_code == 404:
+            raise ValueError(f'深交所没有 {digits} 在 {day} 的申赎清单（非交易日 / 当天还没发布 / 不是 ETF）')
+        names = {'code': 'UnderlyingSecurityID', 'name': 'UnderlyingSymbol', 'quantity': 'ComponentShare', 'flag': 'SubstituteFlag', 'premium': 'PremiumRatio', 'discount': 'DiscountRatio', 'creation': 'CreationCashSubstitute', 'redemption': 'RedemptionCashSubstitute'}
+        id_field, cash_field, count_field = ('SecurityID', 'EstimateCashComponent', 'TotalRecordNum')
+    try:
+        root = ElementTree.fromstring(response.content)
+    except ElementTree.ParseError as exc:
+        if exchange == 'sh' and b'"success":"false"' in response.content:
+            if digits != '510300':
+                etf_pcf('510300')
+                again = _v39_http(url, params={'fundCode': digits}, headers={'Referer': 'https://www.sse.com.cn/'})
+                if b'"success":"false"' in again.content:
+                    raise ValueError(f'上交所没有 {digits} 的申赎清单（不是 ETF 或已终止）') from exc
+        raise RuntimeError(f'{digits} 申赎清单不是有效的 XML，来源可能繁忙或格式已变') from exc
+    head = _pcf_fields(root)
+    if head[id_field] != digits:
+        raise RuntimeError(f'交易所返回的是 {head[id_field]} 的申赎清单，不是 {digits}')
+    if exchange == 'sz' and head['TradingDay'] != day:
+        raise RuntimeError(f"深交所 {day} 的文件里写的是 {head['TradingDay']} 的清单")
+    if want and head['TradingDay'] != want:
+        raise ValueError(f"{digits} 当前清单是 {head['TradingDay']} 的，不是 {want}（沪市没有历史清单）")
+    parts = [_pcf_fields(node) for node in root.iter() if node.tag.split('}')[-1] == 'Component']
+    if len(parts) != _v39_count(head[count_field], '申赎清单成分数'):
+        raise RuntimeError(f'{digits} 申赎清单应有 {head[count_field]} 只成分，实际 {len(parts)} 只')
+    shared = {'etf_code': exchange + digits, 'trading_day': _v39_src_date(head['TradingDay']), 'creation_unit': _v39_req_num(head['CreationRedemptionUnit'], '最小申赎单位'), 'nav': _v39_num(head.get('NAV')), 'nav_per_cu': _v39_num(head.get('NAVperCU')), 'estimated_cash': _v39_num(head.get(cash_field))}
+    rows = [{**shared, 'code': p[names['code']], 'name': p[names['name']], 'quantity': _v39_num(p.get(names['quantity'])), 'substitute_flag': p[names['flag']], 'substitute_rule': _PCF_FLAGS.get(p[names['flag']]), 'premium_ratio': _v39_num(p.get(names['premium'])), 'discount_ratio': _v39_num(p.get(names['discount'])), 'creation_cash': _v39_num(p.get(names['creation'])), 'redemption_cash': _v39_num(p.get(names['redemption'])), 'is_cash_row': p[names['name']] == '申赎现金'} for p in parts]
+    return _v39_frame(rows, 'sse' if exchange == 'sh' else 'szse', response.url, None if rows else [*shared, 'code', 'name', 'quantity', 'substitute_flag', 'substitute_rule', 'premium_ratio', 'discount_ratio', 'creation_cash', 'redemption_cash', 'is_cash_row'])
+
+# ---- SKILL.md block 45 (in 49 行 → out 23 行) ----
 import requests
 import re
 import json
@@ -1725,7 +2065,7 @@ def eastmoney_stock_news(code: str, page_size: int=20) -> list[dict]:
         rows.append({'title': re.sub('<[^>]+>', '', a.get('title', '')), 'content': re.sub('<[^>]+>', '', a.get('content', ''))[:200], 'time': a.get('date', ''), 'source': a.get('mediaName', ''), 'url': a.get('url', '')})
     return rows
 
-# ---- SKILL.md block 40 (in 35 行 → out 22 行) ----
+# ---- SKILL.md block 46 (in 35 行 → out 22 行) ----
 import requests
 import hashlib
 from datetime import datetime
@@ -1749,7 +2089,7 @@ def cls_telegraph(page_size: int=50) -> list[dict]:
         rows.append({'title': item.get('title', '') or item.get('brief', ''), 'content': item.get('content', '') or item.get('brief', ''), 'time': t})
     return rows
 
-# ---- SKILL.md block 41 (in 34 行 → out 17 行) ----
+# ---- SKILL.md block 47 (in 34 行 → out 17 行) ----
 import requests
 import uuid
 
@@ -1768,7 +2108,7 @@ def eastmoney_global_news(page_size: int=50) -> list[dict]:
         rows.append({'title': item.get('title', ''), 'summary': item.get('summary', '')[:200], 'time': item.get('showTime', '')})
     return rows
 
-# ---- SKILL.md block 42 (in 48 行 → out 39 行) ----
+# ---- SKILL.md block 48 (in 48 行 → out 39 行) ----
 import re
 from datetime import datetime, timedelta, timezone
 WSCN_LIVES_URL = 'https://api-one-wscn.awtmt.com/apiv1/content/lives'
@@ -1809,7 +2149,7 @@ def wallstreetcn_lives(channel='global-channel', limit=50, cursor=None):
     frame.attrs['next_cursor'] = payload['data'].get('next_cursor')
     return frame
 
-# ---- SKILL.md block 43 (in 59 行 → out 50 行) ----
+# ---- SKILL.md block 49 (in 59 行 → out 50 行) ----
 import html as _html
 import re
 import time
@@ -1861,13 +2201,13 @@ def cctv_news(date, with_content=True):
             time.sleep(0.2)
     return _v39_frame(rows, 'cctv', url)
 
-# ---- SKILL.md block 45 (in 14 行 → out 1 行) ----
+# ---- SKILL.md block 51 (in 14 行 → out 1 行) ----
 from mootdx.quotes import Quotes
 
-# ---- SKILL.md block 46 (in 11 行 → out 1 行) ----
+# ---- SKILL.md block 52 (in 11 行 → out 1 行) ----
 from mootdx.quotes import Quotes
 
-# ---- SKILL.md block 47 (in 33 行 → out 14 行) ----
+# ---- SKILL.md block 53 (in 33 行 → out 14 行) ----
 import requests
 
 def eastmoney_stock_info(code: str) -> dict:
@@ -1883,7 +2223,7 @@ def eastmoney_stock_info(code: str) -> dict:
     d = r.json().get('data', {})
     return {'code': d.get('f57', ''), 'name': d.get('f58', ''), 'industry': d.get('f127', ''), 'total_shares': d.get('f84', 0), 'float_shares': d.get('f85', 0), 'mcap': d.get('f116', 0), 'float_mcap': d.get('f117', 0), 'list_date': str(d.get('f189', '')), 'price': d.get('f43', 0)}
 
-# ---- SKILL.md block 48 (in 56 行 → out 34 行) ----
+# ---- SKILL.md block 54 (in 56 行 → out 34 行) ----
 import requests
 
 def sina_financial_report(code: str, report_type: str='lrb', num: int=8) -> list[dict]:
@@ -1919,7 +2259,7 @@ def sina_financial_report(code: str, report_type: str='lrb', num: int=8) -> list
         rows.append(rec)
     return rows
 
-# ---- SKILL.md block 49 (in 69 行 → out 43 行) ----
+# ---- SKILL.md block 55 (in 69 行 → out 43 行) ----
 from contextlib import contextmanager
 import baostock as bs
 import pandas as pd
@@ -1964,7 +2304,7 @@ def baostock_valuation_history(code: str, start_date: str, end_date: str) -> pd.
         df[c] = pd.to_numeric(df[c], errors='coerce')
     return df
 
-# ---- SKILL.md block 50 (in 13 行 → out 6 行) ----
+# ---- SKILL.md block 56 (in 13 行 → out 6 行) ----
 def baostock_stock_basic(code: str) -> dict:
     """标的基本信息 — ipoDate(上市日) / outDate(退市日，在市为空) / status(1=上市 0=退市)"""
     bs_code = _bs_code(code)
@@ -1972,7 +2312,7 @@ def baostock_stock_basic(code: str) -> dict:
         df = _rs_to_df(bs.query_stock_basic(code=bs_code))
     return df.iloc[0].to_dict() if not df.empty else {}
 
-# ---- SKILL.md block 51 (in 65 行 → out 33 行) ----
+# ---- SKILL.md block 57 (in 65 行 → out 33 行) ----
 import io
 from typing import Optional
 import pandas as pd
@@ -2007,7 +2347,7 @@ def sw_industry_as_of(df: pd.DataFrame, code: str, as_of: str) -> Optional[dict]
     row = sub.iloc[-1]
     return {'code': code, 'as_of': as_of, 'industry_code': row['industry_code'], 'l1_code': row['l1_code'], 'l2_code': row['l2_code'], 'since': row['start_date'].strftime('%Y-%m-%d')}
 
-# ---- SKILL.md block 52 (in 104 行 → out 83 行) ----
+# ---- SKILL.md block 58 (in 104 行 → out 83 行) ----
 import requests
 EM_CLIST_HOSTS = ['https://push2.eastmoney.com', 'https://push2delay.eastmoney.com']
 
@@ -2092,7 +2432,36 @@ def _st_list_baostock(reason):
     frame.attrs['fallback_reason'] = reason
     return frame
 
-# ---- SKILL.md block 54 (in 79 行 → out 41 行) ----
+# ---- SKILL.md block 60 (in 35 行 → out 27 行) ----
+from datetime import datetime, timedelta, timezone
+
+@_v39_contract
+def suspension_list(date=None):
+    """某天处于停牌状态的沪深北股票：起止时间、停牌期限、原因、预计复牌日。默认今天。
+
+    来源给的是「到那天还没结束的全部停牌」，会夹带以后才开始停的，这里按日期筛掉；所以查越早的日期要翻的页越多
+    （2020 年约 2,100 条、11 秒）。expected_resume 为 None 表示没给复牌日（重组、连续停牌常见）。没有停牌时返回空表。
+    """
+    day = _v39_date(date) if date else datetime.now(timezone(timedelta(hours=8))).date().isoformat()
+    report = 'RPT_CUSTOM_SUSPEND_DATA_INTERFACE'
+    records = _em_datacenter_strict(report, f"""(MARKET="全部")(DATETIME='{day}')""", 'SUSPEND_START_DATE,SECURITY_CODE', '-1,1', max_rows=50000)
+    if len(records) >= 50000:
+        raise RuntimeError('东财停复牌超过 50,000 条，结果会被截断')
+    rows, seen = ([], set())
+    for rec in records:
+        begin, finish = (_em_day(rec['SUSPEND_START_DATE']), _em_day(rec['SUSPEND_END_TIME']))
+        if begin is None:
+            raise RuntimeError(f"东财停复牌 {rec['SECURITY_CODE']} 没有停牌开始日期")
+        key = (rec['SECUCODE'], rec['SUSPEND_START_TIME'], rec['SUSPEND_END_TIME'])
+        if key in seen:
+            raise RuntimeError(f"东财停复牌 {rec['SECUCODE']} 出现两次，翻页结果不可信")
+        seen.add(key)
+        if begin > day or (finish is not None and finish < day):
+            continue
+        rows.append({'date': day, 'code': rec['SECURITY_CODE'], 'name': rec['SECURITY_NAME_ABBR'], 'market': rec['TRADE_MARKET'], 'suspend_from': rec['SUSPEND_START_TIME'], 'suspend_to': rec['SUSPEND_END_TIME'], 'duration': rec['SUSPEND_EXPIRE'], 'reason': rec['SUSPEND_REASON'], 'expected_resume': _em_day(rec['PREDICT_RESUME_DATE'])})
+    return _v39_frame(rows, 'eastmoney', DATACENTER_URL + '?reportName=' + report, ['date', 'code', 'name', 'market', 'suspend_from', 'suspend_to', 'duration', 'reason', 'expected_resume'])
+
+# ---- SKILL.md block 62 (in 79 行 → out 41 行) ----
 import requests
 from datetime import datetime
 
@@ -2135,10 +2504,10 @@ def cninfo_announcements(code: str, page_size: int=30) -> list[dict]:
         rows.append({'title': item.get('announcementTitle', ''), 'type': item.get('announcementTypeName', ''), 'date': _cninfo_ts_to_date(item.get('announcementTime')), 'url': f"https://www.cninfo.com.cn/new/disclosure/detail?annoId={item.get('announcementId', '')}"})
     return rows
 
-# ---- SKILL.md block 55 (in 5 行 → out 1 行) ----
+# ---- SKILL.md block 63 (in 5 行 → out 1 行) ----
 from mootdx.quotes import Quotes
 
-# ---- SKILL.md block 56 (in 83 行 → out 56 行) ----
+# ---- SKILL.md block 64 (in 83 行 → out 56 行) ----
 import requests
 ZTB_UT = '7eea3edcaed734bea9cbfc24409ed989'
 
@@ -2196,7 +2565,7 @@ def em_yzt_pool(date: str) -> list[dict]:
         out.append({'code': p['c'], 'name': p['n'], 'price': p['p'] / 1000, 'pct': round(p['zdp'], 2), 'turnover': round(p['hs'], 2), 'amplitude': round(p['zf'], 2), 'speed': round(p['zs'], 2), 'y_first_seal': _fmt_zt_time(p['yfbt']), 'y_limit_days': p['ylbc'], 'industry': p.get('hybk', ''), 'zt_stat': f"{(p.get('zttj') or {}).get('days', '?')}天{(p.get('zttj') or {}).get('ct', '?')}板"})
     return out
 
-# ---- SKILL.md block 57 (in 33 行 → out 20 行) ----
+# ---- SKILL.md block 65 (in 33 行 → out 20 行) ----
 from datetime import datetime
 
 def ths_limit_up_pool(date: str) -> list[dict]:
@@ -2218,7 +2587,7 @@ def ths_limit_up_pool(date: str) -> list[dict]:
         out.append({'code': it.get('code'), 'name': it.get('name'), 'price': it.get('latest'), 'pct': it.get('change_rate'), 'reason': it.get('reason_type', ''), 'board_type': it.get('limit_up_type', ''), 'seal_rate': it.get('limit_up_suc_rate'), 'break_times': it.get('open_num') or 0, 'seal_amount': it.get('order_amount'), 'high_days': it.get('high_days', ''), 'first_time': datetime.fromtimestamp(int(ft)).strftime('%H:%M:%S') if ft else '', 'is_again': it.get('is_again_limit')})
     return out
 
-# ---- SKILL.md block 58 (in 18 行 → out 8 行) ----
+# ---- SKILL.md block 66 (in 18 行 → out 8 行) ----
 def limit_up_sentiment(date: str) -> dict:
     """打板情绪温度计：连板梯队 + 炸板率 + 涨跌停对比。"""
     zt, zb, dt = (em_zt_pool(date), em_zb_pool(date), em_dt_pool(date))
@@ -2228,7 +2597,7 @@ def limit_up_sentiment(date: str) -> dict:
     zt_n, zb_n = (len(zt), len(zb))
     return {'date': date, 'zt_count': zt_n, 'zb_count': zb_n, 'dt_count': len(dt), 'break_rate': round(zb_n / (zt_n + zb_n) * 100, 1) if zt_n + zb_n else 0, 'max_height': max((s['limit_days'] for s in zt), default=0), 'ladder': dict(sorted(ladder.items()))}
 
-# ---- SKILL.md block 59 (in 48 行 → out 25 行) ----
+# ---- SKILL.md block 67 (in 48 行 → out 25 行) ----
 from datetime import datetime, timedelta, timezone
 CN_TZ = timezone(timedelta(hours=8))
 
@@ -2255,7 +2624,7 @@ def em_stock_monitor(only_active: bool=True) -> list[dict]:
         out.append({'code': x.get('STKCODE', ''), 'name': x.get('STKNAME', ''), 'market': _MONITOR_MARKET.get(raw_mkt, f'?{raw_mkt}'), 'start': start, 'end': end, 'link': x.get('LINK_URL', '')})
     return out
 
-# ---- SKILL.md block 60 (in 93 行 → out 38 行) ----
+# ---- SKILL.md block 68 (in 93 行 → out 38 行) ----
 ANOMALY_BASE = 'https://dycalchis.eastmoney.com/price-anomaly'
 HQ_PARAMS = {'team': 'h5', 'product': 'EastMoney', 'client': 'WAP', 'version': '9001', 'name': 'WAP', 'user': '123'}
 ANOMALY_RULES = {1: '主板连续10个交易日内4次出现同向异常波动', 2: '创业板连续10个交易日内3次出现同向异常波动', 3: '科创板连续10个交易日内3次出现同向异常波动', 4: '连续十个交易日内日收盘价涨跌幅偏离值累计达到+100%', 5: '连续十个交易日内日收盘价涨跌幅偏离值累计达到-50%', 6: '连续三十个交易日内日收盘价涨跌幅偏离值累计达到+200%', 7: '连续三十个交易日内日收盘价涨跌幅偏离值累计达到-70%', 8: '北交所连续10个交易日内3次出现同向异常波动', 40: '连续十个交易日内日收盘价涨跌幅偏离值累计达到+150%', 50: '连续十个交易日内日收盘价涨跌幅偏离值累计达到-60%', 60: '连续30个交易日内日收盘价涨跌幅偏离值累计达到+300%', 70: '连续30个交易日内日收盘价涨跌幅偏离值累计达到-75%'}
@@ -2295,7 +2664,7 @@ def em_price_anomaly_count(page_size: int=50, page_no: int=1, sort_key: str='', 
     items = [{'code': x.get('c'), 'name': x.get('n'), 'market': _anomaly_market(x.get('c'), x.get('m'), x.get('s')), 'price': x.get('p'), 'change_pct': x.get('a'), 'times': x.get('t'), 'deviation': x.get('x'), 'days': x.get('d'), 'board': x.get('s')} for x in d.get('data') or []]
     return {'date': str(d.get('date', '')), 'pages': d.get('pages', 0), 'items': items}
 
-# ---- SKILL.md block 61 (in 70 行 → out 51 行) ----
+# ---- SKILL.md block 69 (in 70 行 → out 51 行) ----
 import requests
 SINA_OPT_HDR = {'Referer': 'https://stock.finance.sina.com.cn/', 'User-Agent': UA}
 
@@ -2348,7 +2717,7 @@ def sina_option_greeks(code: str) -> dict:
     v = [raw[0]] + raw[4:]
     return {'name': v[0], 'volume': _opt_f(v[1]), 'delta': _opt_f(v[2]), 'gamma': _opt_f(v[3]), 'theta': _opt_f(v[4]), 'vega': _opt_f(v[5]), 'iv': _opt_f(v[6]), 'high': _opt_f(v[7]), 'low': _opt_f(v[8]), 'trade_code': v[9], 'strike': _opt_f(v[10]), 'last': _opt_f(v[11]), 'theory': _opt_f(v[12])}
 
-# ---- SKILL.md block 62 (in 37 行 → out 24 行) ----
+# ---- SKILL.md block 70 (in 37 行 → out 24 行) ----
 import requests
 from datetime import datetime
 
@@ -2374,7 +2743,7 @@ def cninfo_irm(code: str, page_size: int=30, page_num: int=1) -> list[dict]:
         out.append({'code': it.get('stockCode'), 'company': it.get('companyShortName'), 'question': it.get('mainContent'), 'answer': it.get('attachedContent'), 'answerer': it.get('attachedAuthor'), 'ask_time': datetime.fromtimestamp(pd / 1000).strftime('%Y-%m-%d %H:%M') if pd else ''})
     return out
 
-# ---- SKILL.md block 63 (in 72 行 → out 51 行) ----
+# ---- SKILL.md block 71 (in 72 行 → out 51 行) ----
 EM_HOT_BODY = {'appId': 'appId01', 'globalId': '786e4c21-70dc-435a-93bb-38'}
 
 def ths_hot_list(period: str='hour') -> list[dict]:
@@ -2427,7 +2796,7 @@ def em_hot_concept(code: str) -> list[dict]:
         return []
     return [{'concept': x.get('conceptName'), 'bk': x.get('conceptId'), 'hit': x.get('hitCount')} for x in data]
 
-# ---- SKILL.md block 64 (in 209 行 → out 171 行) ----
+# ---- SKILL.md block 72 (in 209 行 → out 171 行) ----
 import datetime as _dt
 import html as _html
 import re
@@ -2600,7 +2969,7 @@ def sse_e_interaction(code=None, kind='answered', page=1, page_size=10):
         raise RuntimeError('上证e互动返回了其他公司的问答，uid 映射可能已变')
     return _v39_frame(rows, 'sse_e', response.url, ['id', 'code', 'name', 'asker', 'question', 'question_time', 'answer', 'answer_time'])
 
-# ---- SKILL.md block 66 (in 109 行 → out 73 行) ----
+# ---- SKILL.md block 74 (in 109 行 → out 73 行) ----
 import io
 import re
 from typing import Optional
@@ -2675,7 +3044,7 @@ def pboc_social_financing(year: Optional[int]=None) -> pd.DataFrame:
         raise RuntimeError(f'社融表解析后无有效月份（{target} 年），格式可能已变更')
     return df
 
-# ---- SKILL.md block 67 (in 94 行 → out 55 行) ----
+# ---- SKILL.md block 75 (in 94 行 → out 55 行) ----
 import re
 import requests
 NBS_INDEX = 'https://www.stats.gov.cn/sj/zxfb/'
@@ -2732,7 +3101,7 @@ def nbs_pmi() -> dict:
         raise RuntimeError(f'PMI 正文措辞可能已变更，无法解析 {absent}；请核对页面：{url}')
     return result
 
-# ---- SKILL.md block 68 (in 82 行 → out 74 行) ----
+# ---- SKILL.md block 76 (in 82 行 → out 74 行) ----
 import re
 from datetime import date, datetime, timedelta
 CHINABOND_HISTORY_URL = 'https://yield.chinabond.com.cn/cbweb-pbc-web/pbc/historyQuery'
@@ -2808,7 +3177,7 @@ def chinabond_yield_curve(start, end=None, curve='all'):
         raise RuntimeError('中债收益率出现重复的 日期+曲线')
     return frame
 
-# ---- SKILL.md block 69 (in 37 行 → out 29 行) ----
+# ---- SKILL.md block 77 (in 37 行 → out 29 行) ----
 CHINAMONEY_FIXING_URL = 'https://www.chinamoney.com.cn/r/cms/www/chinamoney/data/currency/{name}-chrt.csv'
 
 @_v39_contract
@@ -2839,7 +3208,7 @@ def repo_fixing_rates(kind='FR'):
         raise RuntimeError('定盘利率日期重复')
     return frame
 
-# ---- SKILL.md block 70 (in 15 行 → out 11 行) ----
+# ---- SKILL.md block 78 (in 15 行 → out 11 行) ----
 @_v39_contract
 def lpr_history():
     """贷款市场报价利率 LPR 全历史。单位 %。
@@ -2852,7 +3221,7 @@ def lpr_history():
         raise RuntimeError('东财 LPR 报表里没有 LPR 数据')
     return _v39_frame(out, 'eastmoney', DATACENTER_URL + '?reportName=RPTA_WEB_RATE')
 
-# ---- SKILL.md block 71 (in 86 行 → out 70 行) ----
+# ---- SKILL.md block 79 (in 87 行 → out 71 行) ----
 from datetime import datetime, timedelta, timezone
 WSCN_MACRO_URL = 'https://api-one-wscn.awtmt.com/apiv1/finance/macrodatas'
 _CN_TZ = timezone(timedelta(hours=8))
@@ -2867,18 +3236,19 @@ def macro_calendar(start, end=None, country=None, min_importance=1):
 
     start/end: 'YYYY-MM-DD'（北京时间，含两端）；end 默认 start 后 6 天；区间含两端最多 92 天。
     接口单次只允许一周，本函数按 7 天切片。country 例: '中国' / '美国'；
-    importance 1–4，数字越大越重要（实测 4 = 工业增加值、社零这类头条数据），min_importance 按它过滤。
+    importance 1–4，数字越大越重要（实测 4 = 工业增加值、社零这类头条数据），0 = 没评级（少数公司事件）；
+    min_importance 按它过滤，默认 1 不含没评级的，传 0 全要。
     kind: data=经济数据，event=事件。
     满 7 天且已开始的窗口 0 条抛 RuntimeError（实测过去任一周都有 150 条以上）；
     单日、周末或三周以后的日期可能确实为空（2026-09-19 周六 0 条），整个区间都没有条目时抛 ValueError；
-    min_importance 只收 1–4，区间有条目但按 country / min_importance 筛完为空也抛 ValueError（不返回空表）。
+    min_importance 只收 0–4，区间有条目但按 country / min_importance 筛完为空也抛 ValueError（不返回空表）。
     """
     first = datetime.strptime(_v39_date(start), '%Y-%m-%d').date()
     last = datetime.strptime(_v39_date(end), '%Y-%m-%d').date() if end else first + timedelta(days=6)
     if first > last or (last - first).days > 91:
         raise ValueError('区间需满足 start ≤ end 且含两端不超过 92 天')
-    if isinstance(min_importance, bool) or str(min_importance) not in ('1', '2', '3', '4'):
-        raise ValueError('min_importance 只能是 1–4（数字越大越重要）')
+    if isinstance(min_importance, bool) or str(min_importance) not in ('0', '1', '2', '3', '4'):
+        raise ValueError('min_importance 只能是 0–4（数字越大越重要，0 = 连没评级的也要）')
     rows, cursor, url = ({}, first, WSCN_MACRO_URL)
     today = datetime.now(_CN_TZ).date()
     while cursor <= last:
@@ -2907,8 +3277,8 @@ def macro_calendar(start, end=None, country=None, min_importance=1):
             if not cursor <= when.date() <= stop:
                 raise RuntimeError(f'华尔街见闻 请求 {cursor}~{stop} 却返回了 {when:%Y-%m-%d} 的条目，结果不可信')
             level = item.get('importance')
-            if isinstance(level, bool) or not isinstance(level, int) or level not in (1, 2, 3, 4):
-                raise RuntimeError(f'华尔街见闻宏观日历 importance 超出 1–4: {level!r}')
+            if isinstance(level, bool) or not isinstance(level, int) or level not in (0, 1, 2, 3, 4):
+                raise RuntimeError(f'华尔街见闻宏观日历 importance 超出 0–4: {level!r}')
             if item['id'] in rows:
                 raise RuntimeError(f"华尔街见闻宏观日历 id {item['id']!r} 出现两次，结果不可信")
             rows[item['id']] = {'time': when.strftime('%Y-%m-%d %H:%M'), 'country': item.get('country'), 'title': item.get('title'), 'kind': {'FD': 'data', 'FE': 'event'}.get(item.get('calendar_type'), item.get('calendar_type')), 'importance': level, 'actual': _blank_none(item.get('actual')), 'forecast': _blank_none(item.get('forecast')), 'previous': _blank_none(item.get('previous')), 'revised': _blank_none(item.get('revised')), 'unit': item.get('unit') or None, 'period': item.get('period') or None}
@@ -2924,7 +3294,218 @@ def macro_calendar(start, end=None, country=None, min_importance=1):
         raise ValueError(f"{first}~{last} 有条目，但 country={country!r} / min_importance={min_importance} 筛完是空的（country 例: '中国' / '美国'）")
     return frame
 
-# ---- SKILL.md block 73 (in 178 行 → out 146 行) ----
+# ---- SKILL.md block 81 (in 153 行 → out 122 行) ----
+import json
+from datetime import datetime, timedelta, timezone
+NBS_BASE = 'https://data.stats.gov.cn/dg/website/publicrelease/web/external'
+_NBS_HEADERS = {'Referer': 'https://data.stats.gov.cn/dg/website/page.html', 'Content-Type': 'application/json'}
+_NBS_FREQ = {'month': (1, 'MM'), 'quarter': (2, 'SS'), 'year': (3, 'YY')}
+NBS_PRESETS = {'cpi': ('month', ['价格指数', '居民消费价格分类指数(上年同月=100)', '全国居民消费价格分类指数(上年同月=100)']), 'ppi': ('month', ['价格指数', '工业生产者出厂价格分类指数', '工业生产者出厂价格指数(上年同月=100)']), 'industrial': ('month', ['工业', '规上工业增加值增长速度']), 'retail': ('month', ['国内贸易', '社会消费品零售总额']), 'fixed_investment': ('month', ['固定资产投资(不含农户)', '固定资产投资概况']), 'unemployment': ('month', ['城镇调查失业率', '城镇调查失业率']), 'money_supply': ('month', ['金融', '货币供应量']), 'trade': ('month', ['对外经济', '货物进出口总额']), 'gdp': ('quarter', ['国民经济核算', '国内生产总值(现价)']), 'gdp_growth': ('quarter', ['国民经济核算', '国内生产总值指数'])}
+
+def _nbs_name(text):
+    """目录名里夹着不规则空格和全半角括号，比较前统一。"""
+    return re.sub('\\s+', '', str(text)).replace('（', '(').replace('）', ')')
+
+def _nbs_call(path, params=None, body=None):
+    response = _v39_http(NBS_BASE + path, params=params, headers=_NBS_HEADERS, timeout=(10, 60), method='POST' if body is not None else 'GET', data=json.dumps(body) if body is not None else None)
+    payload = _v39_json(response)
+    if not isinstance(payload, dict) or payload.get('success') is not True or payload.get('data') is None:
+        raise RuntimeError(f'国家统计局返回错误: {str(payload)[:160]}')
+    return payload['data']
+
+def _nbs_children(pid, freq):
+    return _v39_rows(_nbs_call('/new/queryIndexTreeAsync', {'pid': pid, 'code': _NBS_FREQ[freq][0]}), '统计局目录')
+
+def _nbs_leaf(node):
+    if not isinstance(node['isLeaf'], bool):
+        raise RuntimeError(f"统计局目录的 isLeaf 不再是布尔值: {node['isLeaf']!r}")
+    return node['isLeaf']
+
+def _nbs_locate(path, freq):
+    """按名字走目录，返回 (根 id, 最后一级匹配到的节点列表)。"""
+    roots = _nbs_children('', freq)
+    if not roots:
+        raise RuntimeError('国家统计局目录是空的')
+    root, nodes = (roots[0]['_id'], [roots[0]])
+    for depth, name in enumerate(path):
+        children = _nbs_children(nodes[0]['_id'], freq)
+        want = _nbs_name(name)
+        nodes = [c for c in children if _nbs_name(c['name']) == want]
+        if not nodes and depth == len(path) - 1:
+            nodes = [c for c in children if _nbs_name(c['name']).startswith(want)]
+        if not nodes:
+            raise ValueError(f'统计局目录里没有「{name}」；这一级有: ' + ' / '.join((_nbs_name(c['name']) for c in children)))
+    return (root, nodes)
+
+@_v39_contract
+def nbs_catalog(path=(), freq='month'):
+    """浏览国家统计局数据目录：返回 path 这一级下面的条目名（is_leaf=True 的可以交给 nbs_data 取数）。"""
+    if freq not in _NBS_FREQ:
+        raise ValueError('freq 只能是 month / quarter / year')
+    _, nodes = _nbs_locate(list(path), freq)
+    rows = [{'name': _nbs_name(c['name']), 'is_leaf': _nbs_leaf(c)} for node in nodes for c in _nbs_children(node['_id'], freq)]
+    return _v39_frame(rows, 'nbs', NBS_BASE + '/new/queryIndexTreeAsync', ['name', 'is_leaf'])
+
+def _nbs_period(value, freq):
+    """'2026' / '2026-11' / '2026Q3' → (接口的期码, 可比较的 6 位数字)。"""
+    text = str(value).strip().upper()
+    suffix = _NBS_FREQ[freq][1]
+    if freq == 'year':
+        match = re.fullmatch('([0-9]{4})', text)
+        if match:
+            return text + suffix
+    elif freq == 'quarter':
+        match = re.fullmatch('([0-9]{4})-?Q([1-4])', text)
+        if match:
+            return f'{match.group(1)}0{match.group(2)}{suffix}'
+    else:
+        match = re.fullmatch('([0-9]{4})-?(0[1-9]|1[0-2])', text)
+        if match:
+            return match.group(1) + match.group(2) + suffix
+    raise ValueError(f"{value!r} 不是 {freq} 的写法：月 '2026-11'、季 '2026Q3'、年 '2026'")
+
+@_v39_contract
+def nbs_data(indicator, start, end=None, freq=None):
+    """国家统计局数据库（官方，全国口径）：CPI / PPI / 工业 / 社零 / 投资 / 失业率 / M2 / 进出口 / GDP，以及目录里的任意指标。
+
+    indicator: NBS_PRESETS 里的名字（'cpi' 'ppi' 'industrial' 'retail' 'fixed_investment' 'unemployment'
+               'money_supply' 'trade' 'gdp' 'gdp_growth'），或 nbs_catalog() 一级级查到的目录路径列表（须同时给 freq）。
+    start / end: 月 '2025-01'、季 '2025Q1'、年 '2020'；end 默认到今年底。
+    返回长表：period / indicator / value / unit / table。还没发布的期不返回；一期都没有抛 ValueError。
+    CPI、PPI 是「上年同月 = 100」的指数，100.6 表示同比涨 0.6%；统计局每年 1、2 月的工业和社零只发累计值。
+    """
+    if isinstance(indicator, str):
+        if indicator not in NBS_PRESETS:
+            raise ValueError('indicator 只能是 ' + ' / '.join(NBS_PRESETS) + '，或目录路径列表')
+        preset_freq, path = NBS_PRESETS[indicator]
+        if freq not in (None, preset_freq):
+            raise ValueError(f'{indicator} 是 {preset_freq} 数据')
+        freq = preset_freq
+    else:
+        path = list(indicator)
+        if freq not in _NBS_FREQ or not path:
+            raise ValueError('传目录路径时要同时给 freq：month / quarter / year')
+    this_year = datetime.now(timezone(timedelta(hours=8))).year
+    first = _nbs_period(start, freq)
+    last = _nbs_period(end if end else {'month': f'{this_year}-12', 'quarter': f'{this_year}Q4', 'year': str(this_year)}[freq], freq)
+    if first > last:
+        raise ValueError('start 不能晚于 end')
+    root, nodes = _nbs_locate(path, freq)
+    rows = []
+    for node in nodes:
+        if not _nbs_leaf(node):
+            raise ValueError(f"「{_nbs_name(node['name'])}」下面还有分类，请用 nbs_catalog() 再往下选一级")
+        listing = _nbs_call('/new/queryIndicatorsByCid', {'cid': node['_id'], 'dt': '', 'name': ''})
+        ids = [item['_id'] for item in _v39_rows(listing.get('list') if isinstance(listing, dict) else None, '统计局指标')]
+        if not ids:
+            raise RuntimeError(f"统计局「{_nbs_name(node['name'])}」没有指标")
+        periods = _nbs_call('/stream/esData', body={'cid': node['_id'], 'indicatorIds': ids, 'daCatalogId': '', 'showType': '1', 'rootId': root, 'das': [{'text': '全国', 'value': '000000000000'}], 'dts': [f'{first}-{last}']})
+        for period in _v39_rows(periods, '统计局数据'):
+            stamp = str(period['code'])
+            if not re.fullmatch('[0-9]{4}([0-9]{2})?' + _NBS_FREQ[freq][1], stamp) or not first <= stamp <= last:
+                raise RuntimeError(f'统计局返回了请求区间以外的期 {stamp}')
+            label = {'month': f'{stamp[:4]}-{stamp[4:6]}', 'quarter': f'{stamp[:4]}Q{stamp[5:6]}', 'year': stamp[:4]}[freq]
+            if not isinstance(period['values'], list):
+                raise RuntimeError(f"统计局 {label} 的数据不是列表: {str(period['values'])[:80]}")
+            for cell in _v39_rows(period['values'], '统计局数据'):
+                value = _v39_num(cell['value'])
+                if value is not None:
+                    rows.append({'period': label, 'indicator': _nbs_name(cell['i_showname']), 'value': value, 'unit': None if cell.get('du_name') in ('无', '', None) else cell['du_name'], 'table': _nbs_name(node['name'])})
+    if not rows:
+        raise ValueError(f"统计局在 {start}~{end or '现在'} 没有已发布的数据")
+    frame = _v39_frame(rows, 'nbs', NBS_BASE + '/stream/esData')
+    if frame.duplicated(['period', 'indicator', 'table']).any():
+        raise RuntimeError('统计局同一期同一指标出现两次，结果不可信')
+    return frame.sort_values(['period', 'table', 'indicator']).reset_index(drop=True)
+
+# ---- SKILL.md block 83 (in 99 行 → out 85 行) ----
+from datetime import datetime, timedelta, timezone
+CHINAMONEY_API = 'https://www.chinamoney.com.cn/ags/ms/'
+CNY_PAIRS = 'USD/CNY EUR/CNY 100JPY/CNY HKD/CNY GBP/CNY AUD/CNY NZD/CNY SGD/CNY CHF/CNY CAD/CNY CNY/MOP CNY/MYR CNY/RUB CNY/ZAR CNY/KRW CNY/AED CNY/SAR CNY/HUF CNY/PLN CNY/DKK CNY/SEK CNY/NOK CNY/TRY CNY/MXN CNY/THB'.split()
+_SHIBOR_TENORS = {'ON': 'on', '1W': '1w', '2W': '2w', '1M': '1m', '3M': '3m', '6M': '6m', '9M': '9m', '1Y': '1y'}
+
+def _chinamoney_windows(start, end):
+    """货币网一次最多给一年：按 360 天切片。"""
+    first = datetime.strptime(_v39_date(start), '%Y-%m-%d').date()
+    last = datetime.strptime(_v39_date(end), '%Y-%m-%d').date() if end else datetime.now(timezone(timedelta(hours=8))).date()
+    if first > last:
+        raise ValueError('start 不能晚于 end')
+    while first <= last:
+        stop = min(first + timedelta(days=359), last)
+        yield (first.isoformat(), stop.isoformat())
+        first = stop + timedelta(days=1)
+
+def _chinamoney_call(path, params, referer):
+    response = _v39_http(CHINAMONEY_API + path, params=params, headers={'Referer': referer}, session=V39_RETRY_SESSION)
+    payload = _v39_json(response)
+    data = payload.get('data') if isinstance(payload, dict) else None
+    if not isinstance(data, dict) or str((payload.get('head') or {}).get('rep_code')) != '200':
+        raise RuntimeError(f'货币网返回错误: {str(payload)[:160]}')
+    if data.get('flagMessage'):
+        raise RuntimeError(f"货币网拒绝了请求: {data['flagMessage']}")
+    return (data, _v39_rows(payload.get('records'), '货币网 records'))
+
+@_v39_contract
+def cny_central_parity(start, end=None, pairs=('USD/CNY', 'EUR/CNY', '100JPY/CNY', 'HKD/CNY')):
+    """人民币汇率中间价（外汇交易中心官方，每个交易日 9:15 公布）。返回长表 date / pair / rate。
+
+    pairs: 货币对，写法照来源：'USD/CNY'、'100JPY/CNY'（100 日元兑人民币）、'CNY/KRW'（1 人民币兑韩元）等共 25 个；
+           传 None 取全部。早年还没挂牌的货币对没有行。
+    """
+    wanted = list(pairs) if pairs is not None else None
+    if wanted is not None and (isinstance(pairs, str) or not wanted or (not set(wanted) <= set(CNY_PAIRS))):
+        raise ValueError('pairs 要传货币对列表（取全部传 None），可选: ' + ' '.join(CNY_PAIRS))
+    rows, url = ([], CHINAMONEY_API + 'cm-u-bk-ccpr/CcprHisNew')
+    for begin, stop in _chinamoney_windows(start, end):
+        page, pages, total, records, columns = (1, 1, None, [], [])
+        while page <= pages:
+            data, batch = _chinamoney_call('cm-u-bk-ccpr/CcprHisNew', {'startDate': begin, 'endDate': stop, 'currency': ','.join(wanted or []), 'pageNum': page, 'pageSize': 50}, 'https://www.chinamoney.com.cn/chinese/bkccpr/')
+            size = (_v39_count(data['pageTotal'], '中间价页数'), _v39_count(data['total'], '中间价条数'))
+            if page > 1 and size != (pages, total):
+                raise RuntimeError(f'中间价翻页时总数从 {(pages, total)} 变成 {size}，请重试')
+            pages, total = size
+            labels = _v39_labels(data['searchlist'] if wanted else data['head'], '中间价货币对')
+            if page > 1 and labels != columns or (wanted and set(labels) != set(wanted)):
+                raise RuntimeError(f'中间价第 {page} 页的货币对是 {labels}，和请求或前一页不一致')
+            columns = labels
+            records.extend(batch)
+            page += 1
+        if len(records) != total:
+            raise RuntimeError(f'中间价 {begin}~{stop} 应有 {total} 天，实际 {len(records)} 天')
+        for rec in records:
+            day = _v39_src_date(rec['date'])
+            if not begin <= day <= stop or not isinstance(rec['values'], list) or len(rec['values']) != len(columns):
+                raise RuntimeError(f'中间价行格式改变: {str(rec)[:120]}')
+            rows.extend(({'date': day, 'pair': pair, 'rate': _v39_num(value)} for pair, value in zip(columns, rec['values']) if _v39_num(value) is not None))
+    if not rows:
+        raise ValueError('所给区间没有人民币中间价（非交易日或太早）')
+    frame = _v39_frame(rows, 'chinamoney', url).sort_values(['pair', 'date']).reset_index(drop=True)
+    if frame.duplicated(['date', 'pair']).any():
+        raise RuntimeError('人民币中间价同一天同一货币对出现两次')
+    return frame
+
+@_v39_contract
+def shibor_rates(start, end=None):
+    """上海银行间同业拆放利率 Shibor（官方，2006-10 起每个交易日 11:00 公布）：隔夜到 1 年共 8 档，单位 %。"""
+    rows, url = ([], CHINAMONEY_API + 'cm-u-bk-shibor/ShiborHis')
+    for begin, stop in _chinamoney_windows(start, end):
+        data, records = _chinamoney_call('cm-u-bk-shibor/ShiborHis', {'lang': 'cn', 'startDate': begin, 'endDate': stop}, 'https://www.chinamoney.com.cn/chinese/bkshibor/')
+        for key in ('total', 'totalCount'):
+            if data.get(key) is not None and _v39_count(data[key], 'Shibor 条数') != len(records):
+                raise RuntimeError(f'Shibor {begin}~{stop} 应有 {data[key]} 天，实际 {len(records)} 天')
+        for rec in records:
+            day = _v39_src_date(rec['showDateCN'])
+            if not begin <= day <= stop:
+                raise RuntimeError(f'Shibor 请求 {begin}~{stop} 却返回了 {day}')
+            rows.append({'date': day, **{dest: _v39_req_num(rec[src], f'Shibor {src}') for src, dest in _SHIBOR_TENORS.items()}})
+    if not rows:
+        raise ValueError('所给区间没有 Shibor（非交易日，或早于 2006-10-08）')
+    frame = _v39_frame(rows, 'chinamoney', url).sort_values('date').reset_index(drop=True)
+    if frame.duplicated(['date']).any():
+        raise RuntimeError('Shibor 同一天出现两次')
+    return frame
+
+# ---- SKILL.md block 85 (in 178 行 → out 146 行) ----
 import calendar
 import math
 import re
@@ -3072,7 +3653,70 @@ def trading_calendar(year, month):
         raise RuntimeError('日历月份错位或日期不完整，不能继续调度')
     return frame
 
-# ---- SKILL.md block 75 (in 734 行 → out 558 行) ----
+# ---- SKILL.md block 87 (in 76 行 → out 61 行) ----
+from datetime import datetime, timedelta, timezone
+
+@_v39_contract
+def index_daily(index_code, start, end=None, provider='csi'):
+    """指数官方日线：中证指数公司（'csi'，沪深 300 / 中证系列 / 上证系列）或国证指数（'cni'，399xxx / 980xxx 等）。
+
+    返回 date / open / high / low / close / change_pct / volume（股）/ amount（元）/ pe_ttm。
+    两家官方单位不同，这里统一换算：中证给股和亿元，国证给万手和亿元。amount 因此只精确到百万元。
+    pe_ttm 只有中证给（官网字段名叫 peg，数值是滚动市盈率；早年和部分指数为空），国证恒为 None。
+    中证当天的数据要等收盘后才有；部分中证指数早年只有收盘价，开高低为 None。
+    ⚠️ 中证接口遇到起始日不是交易日时，会把下一个交易日的数据冒充成起始日那天多给一行（2026-12-14 实测，
+    起始日传周六 12-05 会多出一行「12-05」），本函数从更早的日期取起再裁掉，不会带出这一行。
+    """
+    if provider not in ('csi', 'cni'):
+        raise ValueError('provider 只能是 csi（中证）或 cni（国证）')
+    code = str(index_code).strip().upper()
+    if not re.fullmatch('[0-9A-Z]{6}', code):
+        raise ValueError('index_code 要 6 位指数代码，例如 000300 / H30269 / 399001')
+    first = _v39_date(start)
+    last = _v39_date(end) if end else datetime.now(timezone(timedelta(hours=8))).date().isoformat()
+    if first > last:
+        raise ValueError('start 不能晚于 end')
+    rows = []
+    if provider == 'csi':
+        url = 'https://www.csindex.com.cn/csindex-home/perf/index-perf'
+        earlier = (datetime.strptime(first, '%Y-%m-%d') - timedelta(days=15)).strftime('%Y%m%d')
+        payload = _v39_json(_v39_http(url, params={'indexCode': code, 'startDate': earlier, 'endDate': last.replace('-', '')}, headers={'Referer': 'https://www.csindex.com.cn/'}))
+        if not isinstance(payload, dict) or str(payload.get('code')) != '200':
+            raise RuntimeError(f'中证指数返回错误: {str(payload)[:160]}')
+        for rec in _v39_rows(payload.get('data'), '中证指数日线'):
+            if rec['indexCode'] != code:
+                raise RuntimeError(f"中证返回了 {rec['indexCode']}，不是请求的 {code}")
+            amount = _v39_num(rec['tradingValue'])
+            rows.append({'date': _v39_src_date(rec['tradeDate']), 'name': rec['indexNameCn'], **{k: _v39_num(rec[k]) for k in ('open', 'high', 'low')}, 'close': _v39_req_num(rec['close'], '收盘'), 'change_pct': _v39_num(rec['changePct']), 'volume': _v39_num(rec['tradingVol']), 'amount': None if amount is None else round(amount * 100000000.0, 2), 'pe_ttm': _v39_num(rec['peg'])})
+    else:
+        url = 'http://hq.cnindex.com.cn/market/market/getIndexDailyDataWithDataFormat'
+        payload = _v39_json(_v39_http(url, params={'indexCode': code, 'startDate': first, 'endDate': last, 'frequency': 'day'}, headers={'Referer': 'http://www.cnindex.com.cn/'}))
+        data = payload.get('data') if isinstance(payload, dict) else None
+        if not isinstance(data, dict) or payload.get('code') != 200:
+            raise RuntimeError(f'国证指数返回错误: {str(payload)[:160]}')
+        fields = data.get('item')
+        if fields != ['timestamp', 'current', 'high', 'open', 'low', 'close', 'chg', 'percent', 'amount', 'volume', 'avg']:
+            raise RuntimeError(f'国证指数日线的列改变: {fields}')
+        if data.get('indexCode') != code:
+            raise RuntimeError(f"国证返回了 {data.get('indexCode')}，不是请求的 {code}")
+        for values in data.get('data') or []:
+            if not isinstance(values, list) or len(values) != len(fields):
+                raise RuntimeError(f'国证指数日线行格式改变: {str(values)[:120]}')
+            rec = dict(zip(fields, values))
+            amount, volume = (_v39_num(rec['amount']), _v39_num(rec['volume']))
+            percent = rec['percent']
+            rows.append({'date': _v39_src_date(rec['timestamp']), 'name': data.get('indexName'), **{k: _v39_num(rec[k]) for k in ('open', 'high', 'low')}, 'close': _v39_req_num(rec['close'], '收盘'), 'change_pct': _v39_num(percent.rstrip('%') if isinstance(percent, str) else percent), 'volume': None if volume is None else round(volume * 1000000.0), 'amount': None if amount is None else round(amount * 100000000.0, 2), 'pe_ttm': None})
+    rows = [r for r in rows if first <= r['date'] <= last]
+    if not rows:
+        raise ValueError(f"{('中证' if provider == 'csi' else '国证')}没有 {code} 在 {first}~{last} 的日线（代码不属于这家 / 区间内无交易日）")
+    frame = _v39_frame(rows, provider, url)
+    frame.insert(0, 'code', code)
+    frame = frame.sort_values('date').reset_index(drop=True)
+    if frame.duplicated(['date']).any():
+        raise RuntimeError('指数日线同一天出现两次')
+    return frame
+
+# ---- SKILL.md block 89 (in 734 行 → out 558 行) ----
 import csv
 import io
 import json
@@ -3632,7 +4276,7 @@ def sge_spot(instrument='Au99.99'):
     frame.attrs['ohlc_anomaly_dates'] = bad
     return frame
 
-# ---- SKILL.md block 77 (in 309 行 → out 197 行) ----
+# ---- SKILL.md block 91 (in 309 行 → out 197 行) ----
 import json
 
 def _v39_limit(limit, upper=5000):
@@ -3831,7 +4475,7 @@ def ipo_calendar(limit=100):
         raise RuntimeError('东财新股日历代码重复')
     return frame
 
-# ---- SKILL.md block 79 (in 62 行 → out 39 行) ----
+# ---- SKILL.md block 93 (in 62 行 → out 39 行) ----
 from datetime import datetime, timedelta, timezone
 _CB_QUOTES = 'f2~01~CONVERT_STOCK_CODE~CONVERT_STOCK_PRICE,f235~10~SECURITY_CODE~TRANSFER_PRICE,f236~10~SECURITY_CODE~TRANSFER_VALUE,f2~10~SECURITY_CODE~CURRENT_BOND_PRICE,f237~10~SECURITY_CODE~TRANSFER_PREMIUM_RATIO'
 _CB_COLUMNS = ['code', 'name', 'status', 'stock_code', 'stock_name', 'rating', 'issue_size_100m', 'apply_date', 'apply_code', 'listing_date', 'delist_date', 'expire_date', 'convert_start', 'initial_convert_price', 'convert_price', 'bond_price', 'stock_price', 'convert_value', 'premium_pct']
@@ -3872,14 +4516,14 @@ def convertible_bonds(include_delisted=False):
         raise RuntimeError('东财可转债列表代码重复')
     return frame
 
-# ---- SKILL.md block 81 (in 6 行 → out 5 行) ----
+# ---- SKILL.md block 95 (in 6 行 → out 5 行) ----
 def forward_pe(price: float, eps_forecast: float) -> float:
     """前向PE = 当前股价 / 未来年度一致预期EPS"""
     if eps_forecast <= 0:
         return float('inf')
     return price / eps_forecast
 
-# ---- SKILL.md block 82 (in 14 行 → out 13 行) ----
+# ---- SKILL.md block 96 (in 14 行 → out 13 行) ----
 import math
 
 def pe_digestion(current_pe: float, cagr: float, target_pe: float=30) -> float:
@@ -3894,7 +4538,7 @@ def pe_digestion(current_pe: float, cagr: float, target_pe: float=30) -> float:
         return float('inf')
     return math.log(current_pe / target_pe) / math.log(1 + cagr)
 
-# ---- SKILL.md block 83 (in 11 行 → out 10 行) ----
+# ---- SKILL.md block 97 (in 11 行 → out 10 行) ----
 def calc_peg(pe: float, cagr: float) -> float:
     """
     PEG = 前向PE / (CAGR * 100)
@@ -3906,7 +4550,7 @@ def calc_peg(pe: float, cagr: float) -> float:
         return float('inf')
     return pe / (cagr * 100)
 
-# ---- SKILL.md block 84 (in 74 行 → out 44 行) ----
+# ---- SKILL.md block 98 (in 72 行 → out 45 行) ----
 import requests
 import urllib.request
 import math
@@ -3946,24 +4590,183 @@ def full_valuation(code: str) -> dict:
                 eps_next = float(vn) if pd.notna(vn) else None
         except (ValueError, TypeError) as e:
             print(f'[WARN] full_valuation EPS 解析失败({e})，估值可能不完整')
-    pe_fwd = price / eps_cur if eps_cur else float('inf')
-    cagr = eps_next / eps_cur - 1 if eps_cur and eps_next else 0
+    positive_eps = eps_cur is not None and eps_cur > 0
+    pe_fwd = price / eps_cur if positive_eps else float('inf')
+    cagr = eps_next / eps_cur - 1 if positive_eps and eps_next else 0
     peg = pe_fwd / (cagr * 100) if cagr > 0 else float('inf')
-    digest = pe_digestion(pe_fwd, cagr) if eps_cur is not None and eps_cur > 0 else float('inf')
-    return {'name': vals[1], 'price': price, 'mcap_yi': mcap, 'pe_ttm': pe_ttm, 'pb': pb, 'eps_cur': eps_cur, 'eps_next': eps_next, 'pe_fwd': round(pe_fwd, 1) if eps_cur else None, 'cagr_pct': round(cagr * 100, 0) if cagr else None, 'peg': round(peg, 2) if peg != float('inf') else None, 'digest_years': round(digest, 1) if math.isfinite(digest) else None, 'analyst_count': analyst_count}
+    digest = pe_digestion(pe_fwd, cagr) if positive_eps else float('inf')
+    return {'name': vals[1], 'price': price, 'mcap_yi': mcap, 'pe_ttm': pe_ttm, 'pb': pb, 'eps_cur': eps_cur, 'eps_next': eps_next, 'pe_fwd': round(pe_fwd, 1) if positive_eps else None, 'cagr_pct': round(cagr * 100, 0) if cagr else None, 'peg': round(peg, 2) if peg != float('inf') else None, 'digest_years': round(digest, 1) if math.isfinite(digest) else None, 'analyst_count': analyst_count}
 
-# ---- SKILL.md block 85 (in 9 行 → out 1 行) ----
+# ---- SKILL.md block 99 (in 9 行 → out 1 行) ----
 stocks = ['688017', '300308', '300476', '002463']
 
-# ---- SKILL.md block 86 (in 26 行 → out 3 行) ----
+# ---- SKILL.md block 100 (in 26 行 → out 3 行) ----
 queries = ['人形机器人产业链深度 2026', '人形机器人减速器 丝杠', '特斯拉Optimus 国产供应链']
 seen_uids = set()
 all_articles = []
 
-# ---- SKILL.md block 87 (in 48 行 → out 1 行) ----
+# ---- SKILL.md block 101 (in 48 行 → out 1 行) ----
 code = '688017'
 
-# ---- SKILL.md block 88 (in 129 行 → out 103 行) ----
+# ---- SKILL.md block 102 (in 178 行 → out 156 行) ----
+import json
+from datetime import datetime, timedelta, timezone
+from html import unescape
+FUND_REFERER = 'https://fundf10.eastmoney.com/'
+FUND_RANK_TYPES = {'all': 'all', 'stock': 'gp', 'mixed': 'hh', 'bond': 'zq', 'index': 'zs', 'qdii': 'qdii', 'fof': 'fof'}
+
+def _fund_get(url, params=None, referer=FUND_REFERER):
+    """天天基金（东财旗下）请求：同样走 em_get 限流。"""
+    try:
+        response = em_get(url, params=params, headers={'Referer': referer}, timeout=40)
+        response.raise_for_status()
+    except requests.RequestException as exc:
+        raise RuntimeError(f'天天基金请求失败: {type(exc).__name__}: {exc}') from exc
+    return response
+
+def _fund_code(code):
+    text = str(code).strip()
+    if not re.fullmatch('[0-9]{6}', text):
+        raise ValueError(f'基金代码要 6 位数字，收到 {code!r}')
+    return text
+
+@_v39_contract
+def fund_list():
+    """全部公募基金的代码、简称、类型（含已清盘以外的各份额，约 3 万条；文件约 3.5 MB）。"""
+    url = 'https://fund.eastmoney.com/js/fundcode_search.js'
+    text = _fund_get(url).content.decode('utf-8-sig', 'replace')
+    match = re.search('=\\s*(\\[.*\\])\\s*;?\\s*$', text, re.S)
+    try:
+        data = json.loads(match.group(1)) if match else None
+    except ValueError:
+        data = None
+    if not data or not all((isinstance(r, list) and len(r) == 5 and re.fullmatch('[0-9]{6}', str(r[0])) for r in data)):
+        raise RuntimeError('天天基金代码表格式改变')
+    if len({r[0] for r in data}) != len(data):
+        raise RuntimeError('天天基金代码表里有重复的代码')
+    return _v39_frame([{'code': r[0], 'name': r[2], 'type': r[3]} for r in data], 'eastmoney', url)
+
+@_v39_contract
+def fund_nav(code, start=None, end=None, limit=200):
+    """公募基金历史净值（场外、ETF、LOF、货币基金都行），新的在前。
+
+    start / end 不给时取最近 limit 条；给了就取整个区间（来源每页固定 20 条，一页一秒，跨十年约两分钟）。
+    普通基金：nav 单位净值、acc_nav 累计净值、change_pct 日增长率。
+    货币基金（money_fund=True）：nav 列是每万份收益（元）、acc_nav 列是七日年化（%），不是净值，别拿去算收益率。
+    dividend 是当天的分红送配说明，没有为 None。
+    """
+    code = _fund_code(code)
+    limit = int(limit)
+    if limit < 1:
+        raise ValueError('limit 必须 ≥ 1')
+    begin, stop = (_v39_date(start) if start else '', _v39_date(end) if end else '')
+    if begin and stop and (begin > stop):
+        raise ValueError('start 不能晚于 end')
+    url, rows, page, total = ('https://api.fund.eastmoney.com/f10/lsjz', [], 1, None)
+    while total is None or len(rows) < total:
+        payload = _v39_json(_fund_get(url, {'fundCode': code, 'pageIndex': page, 'pageSize': 20, 'startDate': begin, 'endDate': stop}))
+        if not isinstance(payload, dict) or payload.get('ErrCode') != 0 or (not isinstance(payload.get('Data'), dict)):
+            raise RuntimeError(f'天天基金净值返回错误: {str(payload)[:160]}')
+        count = _v39_count(payload['TotalCount'], '净值总条数')
+        if total is not None and count != total:
+            raise RuntimeError('翻页时净值总条数变了，请重试')
+        total, data = (count, payload['Data'])
+        if total == 0:
+            raise ValueError(f'没有 {code} 的净值（代码不存在 / 区间内没有净值）')
+        batch = _v39_rows(data.get('LSJZList'), '净值')
+        if not batch:
+            raise RuntimeError(f'净值第 {page} 页是空的，应有 {total} 条、只拿到 {len(rows)} 条')
+        if rows and (data.get('SYType') == '每万份收益') != money:
+            raise RuntimeError('翻页时净值的收益类型变了，请重试')
+        money = data.get('SYType') == '每万份收益'
+        for rec in batch:
+            day = _v39_src_date(rec['FSRQ'])
+            if rows and day >= rows[-1]['date'] or (begin and day < begin) or (stop and day > stop):
+                raise RuntimeError(f'净值日期 {day} 重复、乱序或不在请求区间里，结果不可信')
+            rows.append({'code': code, 'date': day, 'nav': _v39_num(rec['DWJZ']), 'acc_nav': _v39_num(rec['LJJZ']), 'change_pct': _v39_num(rec['JZZZL']), 'purchase': rec['SGZT'], 'redeem': rec['SHZT'], 'dividend': rec.get('FHSP') or None, 'money_fund': money})
+        if len(rows) > total:
+            raise RuntimeError(f'净值应有 {total} 条，实际 {len(rows)} 条')
+        if not begin and (not stop) and (len(rows) >= limit):
+            rows = rows[:limit]
+            break
+        page += 1
+    else:
+        if len(rows) != total:
+            raise RuntimeError(f'净值应有 {total} 条，实际 {len(rows)} 条')
+    return _v39_frame(rows, 'eastmoney', url)
+
+@_v39_contract
+def fund_holdings(code, year):
+    """公募基金某一年各季度末的前十大重仓股：占净值比例 %、持股数（万股）、市值（万元）。
+
+    港股、美股也在里面（market 列是东财的市场号：1 沪、0 深北、116 港、105/106/107 美）。
+    债券型、货币型基金没有股票持仓，返回空表。只有定期报告披露的前十大，不是完整持仓。
+    """
+    code, year = (_fund_code(code), int(year))
+    url = 'https://fundf10.eastmoney.com/FundArchivesDatas.aspx'
+    text = _fund_get(url, {'type': 'jjcc', 'code': code, 'topline': 10, 'year': year, 'month': ''}).content.decode('utf-8', 'replace')
+    match = re.search('content:"(.*)",arryear:\\[([0-9,]*)\\],curyear:([0-9]+)', text, re.S)
+    if not match:
+        raise RuntimeError('天天基金持仓页格式改变')
+    rows = []
+    if match.group(1) and int(match.group(3)) != year:
+        raise ValueError(f'{code} 没有 {year} 年的持仓（来源给的是 {match.group(3)} 年）')
+    boxes = re.split('<div class=[\'\\"]boxitem', match.group(1))[1:]
+    if match.group(1).strip() and (not boxes):
+        raise RuntimeError(f'天天基金 {code} 的持仓页有内容却没有认出季度，格式可能已变')
+    for box in boxes:
+        stamp = re.search('截止至：<font[^>]*>([0-9-]+)<', box)
+        head = [re.sub('<[^>]+>', '', h) for h in re.findall('<th[^>]*>(.*?)</th>', box, re.S)]
+        if not stamp or head[:3] != ['序号', '股票代码', '股票名称'] or [h[:3] for h in head[-3:]] != ['占净值', '持股数', '持仓市']:
+            raise RuntimeError(f'天天基金持仓表头改变: {head}')
+        if not re.fullmatch(f'{year}-(03-31|06-30|09-30|12-31)', stamp.group(1)):
+            raise RuntimeError(f'天天基金持仓的报告日 {stamp.group(1)} 不是 {year} 年的季末')
+        lines = re.findall('<tr[^>]*>\\s*<td[^>]*>(.*?)</tr>', box, re.S)
+        if not lines:
+            raise RuntimeError(f'天天基金 {code} 有 {stamp.group(1)} 的持仓表头却没有读到行，格式可能已变')
+        for rank, line in enumerate(lines, 1):
+            cells = ['' if '<td' not in '<td>' + c else re.sub('<[^>]+>', '', c).strip() for c in re.split('</td>\\s*<td[^>]*>', line)]
+            market = re.search('/unify/r/([0-9]+)\\.', line)
+            if len(cells) != len(head) or _v39_count(cells[0], '序号') != rank:
+                raise RuntimeError(f'天天基金持仓行的列数或序号不对: {cells}')
+            rows.append({'fund': code, 'report_date': _v39_src_date(stamp.group(1)), 'rank': rank, 'code': cells[1], 'name': unescape(cells[2]), 'market': market.group(1) if market else None, 'pct_of_nav': _v39_num(cells[-3].rstrip('%')), 'shares_wan': _v39_num(cells[-2]), 'value_wan': _v39_num(cells[-1])})
+    return _v39_frame(rows, 'eastmoney', url, None if rows else ['fund', 'report_date', 'rank', 'code', 'name', 'market', 'pct_of_nav', 'shares_wan', 'value_wan'])
+
+@_v39_contract
+def fund_rank(kind='all', sort='1y', limit=100):
+    """开放式基金业绩排行。kind: all / stock / mixed / bond / index / qdii / fof；sort: 1d 1w 1m 3m 6m 1y 2y 3y ytd since。
+
+    涨幅都是百分数，按历史净值算，不代表以后；不含货币基金和部分场内基金。
+    """
+    sorts = {'1d': 'rzdf', '1w': 'zzf', '1m': '1yzf', '3m': '3yzf', '6m': '6yzf', '1y': '1nzf', '2y': '2nzf', '3y': '3nzf', 'ytd': 'jnzf', 'since': 'lnzf'}
+    if kind not in FUND_RANK_TYPES or sort not in sorts:
+        raise ValueError(f"kind 只能是 {' / '.join(FUND_RANK_TYPES)}；sort 只能是 {' / '.join(sorts)}")
+    if not 1 <= int(limit) <= 500:
+        raise ValueError('limit 范围 1–500')
+    today = datetime.now(timezone(timedelta(hours=8))).date()
+    url = 'https://fund.eastmoney.com/data/rankhandler.aspx'
+    text = _fund_get(url, {'op': 'ph', 'dt': 'kf', 'ft': FUND_RANK_TYPES[kind], 'rs': '', 'gs': 0, 'sc': sorts[sort], 'st': 'desc', 'sd': (today - timedelta(days=365)).isoformat(), 'ed': today.isoformat(), 'qdii': '', 'tabSubtype': ',,,,,', 'pi': 1, 'pn': int(limit), 'dx': 1}, 'https://fund.eastmoney.com/data/fundranking.html').content.decode('utf-8', 'replace')
+    match = re.search('datas:(\\[.*?\\]),allRecords:([0-9]+)', text, re.S)
+    if not match:
+        raise RuntimeError(f'天天基金排行格式改变: {text[:160]}')
+    names = ('nav', 'acc_nav', 'chg_1d', 'chg_1w', 'chg_1m', 'chg_3m', 'chg_6m', 'chg_1y', 'chg_2y', 'chg_3y', 'chg_ytd', 'chg_since')
+    try:
+        lines = json.loads(match.group(1))
+    except ValueError as exc:
+        raise RuntimeError('天天基金排行不是有效的 JSON，格式可能已变') from exc
+    rows = []
+    for line in lines:
+        cells = line.split(',')
+        if len(cells) < 17 or not re.fullmatch('[0-9]{6}', cells[0]):
+            raise RuntimeError(f'天天基金排行行格式改变: {line[:120]}')
+        rows.append({'code': cells[0], 'name': cells[1], 'date': _v39_src_date(cells[3]) if cells[3] else None, **{k: _v39_num(v) for k, v in zip(names, cells[4:16])}, 'established': cells[16] or None})
+    if len(rows) != min(int(limit), _v39_count(match.group(2), '排行总数')):
+        raise RuntimeError(f'天天基金排行应有 {min(int(limit), int(match.group(2)))} 条，实际 {len(rows)} 条')
+    if len({r['code'] for r in rows}) != len(rows):
+        raise RuntimeError('天天基金排行里有重复的代码')
+    return _v39_frame(rows, 'eastmoney', url)
+
+# ---- SKILL.md block 104 (in 134 行 → out 108 行) ----
 import json
 import time
 
@@ -3989,10 +4792,15 @@ def margin_trading_backup(trade_date, exchange, code=None):
         code = _official_margin_code(code, exchange)
     if exchange == 'SH':
         url = 'https://query.sse.com.cn/marketdata/tradedata/queryMargin.do'
-        response = _official_get(url, {'isPagination': 'true', 'tabType': 'mxtype', 'detailsDate': trade_date.replace('-', ''), 'pageHelp.pageSize': 5000, 'pageHelp.pageNo': 1, 'pageHelp.beginPage': 1, 'pageHelp.cacheSize': 1, 'pageHelp.endPage': 1}, 'https://www.sse.com.cn/')
-        page = response.json().get('pageHelp') or {}
-        data = page.get('data')
-        if not isinstance(data, list) or not data or len(data) != _official_total(page.get('total')):
+        data, total, page_no = ([], None, 1)
+        while total is None or len(data) < total:
+            response = _official_get(url, {'isPagination': 'true', 'tabType': 'mxtype', 'detailsDate': trade_date.replace('-', ''), 'pageHelp.pageSize': 2000, 'pageHelp.pageNo': page_no, 'pageHelp.beginPage': page_no, 'pageHelp.cacheSize': 1, 'pageHelp.endPage': page_no}, 'https://www.sse.com.cn/')
+            page = response.json().get('pageHelp') or {}
+            batch, count = (page.get('data'), _official_total(page.get('total')))
+            if not isinstance(batch, list) or not batch or (total is not None and count != total):
+                raise RuntimeError('上交所该日数据未发布或分页不完整')
+            data, total, page_no = (data + batch, count, page_no + 1)
+        if len(data) != total:
             raise RuntimeError('上交所该日数据未发布或分页不完整')
         fields = {'rzye': 'margin_balance', 'rzmre': 'margin_buy', 'rqylje': 'short_balance', 'rqyl': 'short_volume', 'rqmcl': 'short_sell_volume'}
         rows = []
@@ -4068,18 +4876,15 @@ def bse_quote_backup(trade_date, code=None):
         rows.append(row)
     return _official_frame(rows, ['date', 'code'], 'bse', url)
 
-# ---- SKILL.md block 90 (in 65 行 → out 44 行) ----
-import json, urllib.request, ssl
-_ctx = ssl.create_default_context()
-_ctx.check_hostname = False
-_ctx.verify_mode = ssl.CERT_NONE
+# ---- SKILL.md block 106 (in 64 行 → out 41 行) ----
+import json, urllib.request
 
 def dragon_tiger_backup(trade_date: str) -> dict:
     """龙虎榜官方备用源（东财被封时用）：上交所+深交所官方，零鉴权权威一手，含营业部席位。"""
     out = {'date': trade_date, 'sse_raw': '', 'szse': []}
     su = f'https://www.szse.cn/api/report/ShowReport/data?SHOWTYPE=JSON&CATALOGID=1842_xxpl&TABKEY=tab1&txtStart={trade_date}&txtEnd={trade_date}&random=0.9'
     req = urllib.request.Request(su, headers={'User-Agent': UA, 'Referer': 'https://www.szse.cn/disclosure/supervision/dealinfo/index.html'})
-    with urllib.request.urlopen(req, timeout=15, context=_ctx) as r:
+    with urllib.request.urlopen(req, timeout=15) as r:
         d = json.loads(r.read())
     for row in d[0].get('data', []):
         out['szse'].append({'code': row.get('zqdm'), 'name': row.get('zqjc'), 'amount': row.get('cjje'), 'reason': row.get('plyy')})
@@ -4105,7 +4910,7 @@ def announcements_backup(code: str, page_size: int=20) -> list:
     if code.startswith(('0', '3')):
         body = json.dumps({'channelCode': ['listedNotice_disc'], 'pageSize': page_size, 'pageNum': 1, 'stock': [code]}).encode()
         req = urllib.request.Request('https://www.szse.cn/api/disc/announcement/annList', data=body, headers={'User-Agent': UA, 'Content-Type': 'application/json', 'Referer': 'https://www.szse.cn/disclosure/listed/notice/index.html'})
-        with urllib.request.urlopen(req, timeout=15, context=_ctx) as r:
+        with urllib.request.urlopen(req, timeout=15) as r:
             d = json.loads(r.read())
         return [{'title': a.get('title'), 'time': a.get('publishTime', '')[:10], 'pdf': 'https://disc.static.szse.cn/download' + a.get('attachPath', '')} for a in d.get('data', [])]
     u = f'https://np-anotice-stock.eastmoney.com/api/security/ann?sr=-1&page_size={page_size}&page_index=1&ann_type=A&client_source=web&stock_list={code}&f_node=0&s_node=0'
@@ -4113,4 +4918,193 @@ def announcements_backup(code: str, page_size: int=20) -> list:
     with urllib.request.urlopen(req, timeout=15) as r:
         d = json.loads(r.read())
     return [{'title': a.get('title'), 'time': a.get('notice_date', '')[:10], 'pdf': f"https://pdf.dfcfw.com/pdf/H2_{a.get('art_code', '')}_1.pdf"} for a in (d.get('data') or {}).get('list') or []]
+
+# ---- SKILL.md block 107 (in 236 行 → out 187 行) ----
+import json
+from datetime import datetime, timedelta, timezone
+TENCENT_STOCK_API = 'https://proxy.finance.qq.com'
+TDX_DATA_HOSTS = {'page3': 'http://page3.tdx.com.cn:7615', 'hot': 'http://hot.icfqs.com:7615'}
+_CLS_POOLS = {'up': 'up_pool', 'streak': 'continuous_up_pool', 'broken': 'up_open_pool', 'down': 'down_pool'}
+
+def _backup_today():
+    return datetime.now(timezone(timedelta(hours=8))).date().isoformat()
+
+@_v39_contract
+def fund_flow_tencent(code, days=50):
+    """个股资金流备胎（腾讯，替 §3.4 / §4.5 东财）：最近 ≤50 个交易日的主力净流入，单位元。沪深个股 + ETF，不含北交所。
+
+    腾讯的「主力」= 单笔成交 ≥20 万元或 ≥6 万股的超大单 + 大单，与东财的分档不同，两家数值不能混着比。
+    最后一行是最近一个交易日，另带 super / big / mid / small 四档净额；历史日子来源只给主力合计，四档为 None。
+    """
+    if not 1 <= int(days) <= 50:
+        raise ValueError('days 范围 1–50')
+    if get_prefix(code) == 'bj':
+        raise ValueError('腾讯资金流不含北交所')
+    symbol, url = (get_prefix(code) + norm_ticker(code), TENCENT_STOCK_API + '/cgi/cgi-bin/fundflow/hsfundtab')
+    payload = _v39_json(_v39_http(url, params={'code': symbol, 'type': 'historyFundFlow,todayFundFlow,fiveDayFundFlow', 'klineNeedDay': int(days)}, headers={'Referer': 'https://gu.qq.com/'}))
+    data = payload.get('data') if isinstance(payload, dict) else None
+    if not isinstance(data, dict):
+        raise RuntimeError(f'腾讯资金流返回错误: {str(payload)[:160]}')
+    if not data.get('historyFundFlow'):
+        raise ValueError(f'腾讯没有 {symbol} 的资金流（代码不存在 / 不支持的品种）')
+    today = data.get('todayFundFlow') or {}
+    if today and today.get('stockCode') != symbol:
+        raise RuntimeError(f"腾讯资金流返回的是 {today.get('stockCode')}，不是 {symbol}")
+    rows = [{'code': symbol, 'date': _v39_src_date(r['date']), 'close': _v39_num(r['price']), 'main_net': _v39_req_num(r['mainNetIn'], '主力净流入'), 'super_net': None, 'big_net': None, 'mid_net': None, 'small_net': None} for r in _v39_rows(data['historyFundFlow'].get('oneDayKlineList'), '腾讯资金流日线')]
+    if not rows or [r['date'] for r in rows] != sorted({r['date'] for r in rows}):
+        raise RuntimeError('腾讯资金流日线为空或日期乱序')
+    recent = _v39_rows((data.get('fiveDayFundFlow') or {}).get('DayMainNetInList'), '腾讯近 5 日资金流')
+    if recent and recent[-1]['date'] == rows[-1]['date'] and today.get('mainNetIn') and (_v39_num(today['mainNetIn']) == _v39_num(recent[-1]['mainNetIn']) == rows[-1]['main_net']):
+        rows[-1].update({dest: _v39_num(today[src]) for dest, src in (('super_net', 'superFlow'), ('big_net', 'bigFlow'), ('mid_net', 'normalFlow'), ('small_net', 'smallFlow'))})
+    return _v39_frame(rows, 'tencent', url)
+
+@_v39_contract
+def board_rank_tencent(kind='industry'):
+    """板块涨跌和资金流备胎（腾讯，替 §3.7 / §3.8 东财）。kind: industry 一级行业 / industry2 二级行业 / concept 概念 / region 地域。
+
+    main_net_wan / _5d / _20d 是当日、5 日、20 日主力净流入（万元）；up_count / total_count 是上涨家数 / 总家数；leader 是领涨股。
+    行业是申万口径，和东财行业板块名称、成分都不同，不能直接对号。
+    """
+    kinds = {'industry': 'hy', 'industry2': 'hy2', 'concept': 'gn', 'region': 'dy'}
+    if kind not in kinds:
+        raise ValueError('kind 只能是 ' + ' / '.join(kinds))
+    found = _tencent_rank_all('pt/getRank', {'board_type': kinds[kind], 'sort_type': 'priceRatio'}, 100, '板块榜单')
+    rows = []
+    for rec in found.values():
+        breadth = re.fullmatch('([0-9]+)/([0-9]+)', str(rec.get('zgb') or ''))
+        leader = rec.get('lzg') or {}
+        rows.append({'code': rec['code'], 'name': rec['name'], 'change_pct': _v39_num(rec['zdf']), 'chg_5d_pct': _v39_num(rec['zdf_d5']), 'chg_20d_pct': _v39_num(rec['zdf_d20']), 'amount_wan': _v39_num(rec['turnover']), 'turnover_pct': _v39_num(rec['hsl']), 'main_net_wan': _v39_num(rec['zljlr']), 'main_net_5d_wan': _v39_num(rec['zljlr_d5']), 'main_net_20d_wan': _v39_num(rec['zljlr_d20']), 'up_count': int(breadth.group(1)) if breadth else None, 'total_count': int(breadth.group(2)) if breadth else None, 'leader_code': leader.get('code'), 'leader_name': leader.get('name'), 'leader_change_pct': _v39_num(leader.get('zdf'))})
+    frame = _v39_frame(rows, 'tencent', TENCENT_RANK_BASE + '/pt/getRank')
+    return frame.sort_values('change_pct', ascending=False, kind='stable').reset_index(drop=True)
+
+@_v39_contract
+def stock_boards_tencent(code):
+    """个股所属板块备胎（腾讯，替 §3.3 东财）：地域 / 行业 / 概念 + 板块当日涨跌幅。"""
+    symbol, url = (get_prefix(code) + norm_ticker(code), TENCENT_STOCK_API + '/ifzqgtimg/appstock/app/stockinfo/plateNew')
+    payload = _v39_json(_v39_http(url, params={'code': symbol, 'app': 'wzq', 'zdf': '1'}, headers={'Referer': 'https://gu.qq.com/'}))
+    data = payload.get('data') if isinstance(payload, dict) else None
+    if not isinstance(data, dict) or payload.get('code') != 0 or 'plate' not in data:
+        raise RuntimeError(f'腾讯所属板块返回错误: {str(payload)[:160]}')
+    rows = [{'code': symbol, 'kind': kind, 'board_code': rec['id'], 'board_name': rec['name'], 'change_pct': _v39_num(rec.get('zdf'))} for kind, key in (('地域', 'area'), ('行业', 'industry'), ('行业', 'plate'), ('概念', 'concept')) for rec in _v39_rows(data.get(key), '腾讯所属板块')]
+    if not rows:
+        raise ValueError(f'腾讯没有 {symbol} 的所属板块（代码不存在，或是北交所 / 基金等没有板块的品种）')
+    frame = _v39_frame(rows, 'tencent', url)
+    return frame.drop_duplicates(['kind', 'board_code']).reset_index(drop=True)
+
+@_v39_contract
+def limit_pool_cls(kind='up'):
+    """涨停 / 连板 / 炸板 / 跌停池备胎（财联社，替 §8.1 东财）：只有最近一个交易日，没有历史日期参数。
+
+    kind: up 涨停 / streak 连板 / broken 炸板（曾涨停后打开）/ down 跌停。含 ST（is_st 列），东财涨停池不含 ST，所以会多几只。
+    reason 是财联社编辑写的涨停原因，「题材|说明」；limit_up_days 是连板数（炸板、跌停没有）。当天没有时返回空表。
+    数据是哪天的看 time 列的日期：周末、节假日和开盘前取到的是上一个交易日的。
+    """
+    if kind not in _CLS_POOLS:
+        raise ValueError('kind 只能是 ' + ' / '.join(_CLS_POOLS))
+    url = 'https://x-quote.cls.cn/quote/index/up_down_analysis'
+    payload = _v39_json(_v39_http(url, params={'app': 'CailianpressWeb', 'os': 'web', 'sv': '8.7.9', 'type': _CLS_POOLS[kind], 'way': 'last_px', 'rever': 1}, headers={'Referer': 'https://www.cls.cn/'}))
+    if not isinstance(payload, dict) or payload.get('code') != 200 or 'data' not in payload:
+        raise RuntimeError(f'财联社涨停池返回错误: {str(payload)[:160]}')
+    pool = _v39_rows(payload['data'], '财联社涨停池')
+    if any((_v39_count(rec['num_stocks'], '财联社涨停池总数') != len(pool) for rec in pool)):
+        raise RuntimeError(f"财联社涨停池自报 {pool[0]['num_stocks']} 只，实际 {len(pool)} 只")
+    if len({str(rec['time'])[:10] for rec in pool if rec['time']}) > 1:
+        raise RuntimeError('财联社涨停池里混了不同日期的股票')
+    rows = [{'code': rec['secu_code'], 'name': str(rec['secu_name']).strip(), 'price': _v39_num(rec['last_px']), 'change_pct': round(_v39_req_num(rec['change'], '涨跌幅') * 100, 4), 'time': rec['time'] or None, 'limit_up_days': _v39_num(rec.get('limit_up_days')), 'is_st': str(rec['is_st']) == '1', 'reason': rec.get('up_reason') or None, 'boards': ','.join((str(p['secu_name']) for p in _v39_rows(rec.get('plate'), '财联社板块'))) or None} for rec in pool]
+    return _v39_frame(rows, 'cls', url, ['code', 'name', 'price', 'change_pct', 'time', 'limit_up_days', 'is_st', 'reason', 'boards'])
+
+def _tdx_data_call(entry, params, host='page3'):
+    """通达信数据中心：返回 [ [ {列: 值}, ... ], ... ]，每个结果集一个列表。"""
+    url = f'{TDX_DATA_HOSTS[host]}/TQLEX?Entry=CWServ.{entry}'
+    payload = _v39_json(_v39_http(url, data=json.dumps({'Params': params, 'oauth_zzfw': '1'}), method='POST', headers={'Content-Type': 'text/plain;charset=UTF-8'}))
+    if not isinstance(payload, dict) or payload.get('ErrorCode') != 0:
+        raise RuntimeError(f'通达信数据中心 {entry} 返回错误: {str(payload)[:160]}')
+    tables = []
+    for table in _v39_rows(payload.get('ResultSets'), f'通达信 {entry}'):
+        names, content = (table['ColName'], table['Content'] or [])
+        if any((not isinstance(r, list) or len(r) != len(names) for r in content)):
+            raise RuntimeError(f'通达信数据中心 {entry} 的行列数不对')
+        if _v39_count(table['Count'], f'通达信 {entry} 行数') != len(content):
+            raise RuntimeError(f"通达信数据中心 {entry} 自报 {table['Count']} 行，实际 {len(content)} 行")
+        tables.append([dict(zip(names, r)) for r in content])
+    return (tables, url)
+
+@_v39_contract
+def block_trade_tdx(date=None):
+    """某天沪深北全部大宗交易备胎（通达信数据中心，替 §4.2 东财）：成交价 / 量（万股）/ 额（万元）/ 折溢价 / 买卖营业部。"""
+    day = _v39_date(date) if date else _backup_today()
+    rows, page, pages = ([], 1, 1)
+    while page <= pages:
+        tables, url = _tdx_data_call('tdxsj_dzjy_gg', ['0', day, '001', '0', str(page), '2000'])
+        if len(tables) < 2 or not tables[1]:
+            raise RuntimeError('通达信大宗交易缺少页数，格式可能已变')
+        count = _v39_count(tables[1][0]['page'], '大宗交易页数')
+        if page > 1 and (count != pages or not tables[0]):
+            raise RuntimeError(f'大宗交易第 {page} 页是空的，或页数从 {pages} 变成了 {count}，请重试')
+        pages = count
+        rows.extend(tables[0])
+        page += 1
+    if not rows:
+        raise ValueError(f'{day} 没有大宗交易（非交易日，或当天还没公布——通常收盘后约 18 点）')
+    return _v39_frame([{'date': day, 'code': r['code'], 'name': r['name'], 'price': _v39_req_num(r['T004'], '成交价'), 'volume_wan': _v39_req_num(r['T006'], '成交量'), 'amount_wan': _v39_req_num(r['T005'], '成交额'), 'close': _v39_num(r['ClosePrice']), 'premium_pct': _v39_num(r['yjl']), 'buyer': r['T007'], 'seller': r['T008']} for r in rows], 'tdx', url)
+
+@_v39_contract
+def dragon_tiger_tdx(code, start, end=None):
+    """个股龙虎榜席位备胎（通达信数据中心，替 §3.5 东财）：区间内每次上榜的买卖营业部和金额（元）。没上榜返回空表。
+
+    同一天既上当日榜又上三日榜时两套席位都给，用 list_type（当日 / 三日）区分，别直接相加；reason 是当天全部上榜原因。"""
+    first, last = (_v39_date(start), _v39_date(end) if end else _backup_today())
+    if first > last:
+        raise ValueError('start 不能晚于 end')
+    digits = norm_ticker(code, stock_only=True)
+    tables, url = _tdx_data_call('cfg_fx_yzlhb', ['yybxq', first, last, digits, '', 0, 2000], 'hot')
+    if len(tables) < 2:
+        raise RuntimeError('通达信龙虎榜返回的结果集不足，格式可能已变')
+    if len(tables[0]) >= 2000:
+        raise RuntimeError(f'{digits} 在 {first}~{last} 的席位超过一次能取的 2,000 行，请把区间切短')
+    reasons = {str(r['rq'])[:10]: r for r in tables[1]}
+    rows = []
+    for rec in tables[0]:
+        day = _v39_src_date(str(rec['rq'])[:10])
+        if rec['gpdm'] != digits or not first <= day <= last or rec['dealtype'] not in ('B', 'S'):
+            raise RuntimeError(f'通达信龙虎榜返回了请求以外的行: {str(rec)[:160]}')
+        day_info = reasons.get(day, {})
+        rows.append({'date': day, 'code': digits, 'name': rec['gpmc'], 'side': '买' if rec['dealtype'] == 'B' else '卖', 'rank': rec['deallevel'], 'list_type': {'dr': '当日', '3r': '三日'}.get(rec['sblx'], rec['sblx']), 'branch': rec['yyb'], 'buy_amount': _v39_num(rec['mrje']), 'sell_amount': _v39_num(rec['mcje']), 'reason': day_info.get('sbmc'), 'change_pct': _v39_num(day_info.get('zdf')), 'close': _v39_num(day_info.get('close_price'))})
+    frame = _v39_frame(rows, 'tdx', url, ['date', 'code', 'name', 'side', 'rank', 'list_type', 'branch', 'buy_amount', 'sell_amount', 'reason', 'change_pct', 'close'])
+    return frame.sort_values(['date', 'list_type', 'side', 'rank'], kind='stable').reset_index(drop=True)
+
+@_v39_contract
+def sse_daily_kline(code, start=None, end=None):
+    """沪深日 K 官方备胎（上交所行情站，不复权、全历史）：价（元）、量（股 / 份）、额（元）。不含北交所。
+
+    沪市指数来源按手给量，这里已乘 100 统一成股。"""
+    market = get_prefix(code)
+    if market == 'bj':
+        raise ValueError('上交所行情站不含北交所；北交所日线用 §1.9 ths_kline()')
+    symbol = market + norm_ticker(code)
+    url = f'https://yunhq.sse.com.cn:32042/v1/{market}1/dayk/{symbol[2:]}'
+    response = _v39_http(url, params={'begin': 0, 'end': -1, 'select': 'date,open,high,low,close,volume,amount'}, headers={'Referer': 'https://www.sse.com.cn/'}, allow_status=(404,))
+    if response.status_code == 404:
+        raise ValueError(f'上交所行情站没有 {symbol}')
+    payload = _v39_json(response)
+    bars = payload.get('kline') if isinstance(payload, dict) else None
+    if not isinstance(bars, list) or str(payload.get('code')) != symbol[2:]:
+        raise RuntimeError(f'上交所日 K 返回错误: {str(payload)[:160]}')
+    if len(bars) != _v39_count(payload.get('total'), '日 K 总数'):
+        raise RuntimeError(f"上交所日 K 应有 {payload.get('total')} 根，实际 {len(bars)} 根")
+    first, last = (_v39_date(start) if start else '', _v39_date(end) if end else '9999-12-31')
+    lot = 100 if symbol.startswith('sh000') else 1
+    rows = []
+    for bar in bars:
+        if not isinstance(bar, list) or len(bar) != 7:
+            raise RuntimeError(f'上交所日 K 行格式改变: {str(bar)[:120]}')
+        day = _v39_src_date(str(bar[0]))
+        if first <= day <= last:
+            rows.append({'code': symbol, 'date': day, **{name: _v39_req_num(v, name) for name, v in zip(('open', 'high', 'low', 'close', 'volume', 'amount'), bar[1:])}})
+            rows[-1]['volume'] *= lot
+    if not rows:
+        raise ValueError(f'上交所行情站在所给区间没有 {symbol} 的日 K')
+    if any((a['date'] >= b['date'] for a, b in zip(rows, rows[1:]))):
+        raise RuntimeError(f'上交所日 K {symbol} 的日期重复或乱序，结果不可信')
+    return _v39_frame(rows, 'sse', url)
 
