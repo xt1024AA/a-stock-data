@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """a-stock-data 运行时 —— 由 scripts/build_runtime.py 从 SKILL.md 生成，请勿手改。
 
-生成源：SKILL.md（sha256 f9e67c5ee7eb5187…）
+生成源：SKILL.md（sha256 71d97dd1ddbcf75a…）
 生成物：skills/a-stock-data/runtime/astock_runtime.py
 重新生成：python scripts/build_runtime.py
 
@@ -948,7 +948,7 @@ def baidu_kline_with_ma(code: str, start_time: str='') -> dict:
     rows = md.get('marketData', '').split(';')
     return {'keys': keys, 'rows': rows}
 
-# ---- SKILL.md block 13 (in 162 行 → out 117 行) ----
+# ---- SKILL.md block 13 (in 190 行 → out 141 行) ----
 import json
 import re
 import requests
@@ -1004,7 +1004,26 @@ def apply_adjust(bars, factors: list, kind: str='qfq', price_keys=('open', 'high
     输出保留 4 位小数，另记 adj_split/adj_dividend；基金 qfq 舍入后非正价抛错，长区间改用 hfq。
 
     因子表是「生效日 → 因子」的阶梯，每根 K 线取**不晚于它**的最近一个因子。
+    K 线和因子日期支持 YYYY-MM-DD 开头（后面可带时分）或 8 位 YYYYMMDD，统一按交易日比较；
+    其他写法、无效日期或缺 date 键时报 ValueError，写明是 K 线还是因子、第几行（按位置从 0 数）。
     """
+    import re
+    from datetime import date
+
+    def trading_day(value, where):
+        text = str(value).strip()
+        if re.fullmatch('[0-9]{8}', text):
+            text = f'{text[:4]}-{text[4:6]}-{text[6:]}'
+        elif re.match('[0-9]{4}-[0-9]{2}-[0-9]{2}', text):
+            text = text[:10]
+        else:
+            text = None
+        if text is not None:
+            try:
+                return date.fromisoformat(text).isoformat()
+            except ValueError:
+                pass
+        raise ValueError(f'{where}的日期无效：{value!r}；只支持 YYYY-MM-DD 开头或 8 位 YYYYMMDD')
     if kind not in ('qfq', 'hfq'):
         raise ValueError(f"kind 只能是 'qfq' 或 'hfq'，收到 {kind!r}")
     if not factors:
@@ -1022,17 +1041,23 @@ def apply_adjust(bars, factors: list, kind: str='qfq', price_keys=('open', 'high
         if date_col is None:
             raise ValueError(f'DataFrame 需含 date 或 datetime 列，实际列={list(bars.columns)}')
         rows = bars.to_dict('records')
-        for r in rows:
-            r['date'] = str(r[date_col])[:10]
     else:
+        date_col = 'date'
         rows = [dict(b) for b in bars]
-        for r in rows:
-            if 'date' not in r:
-                raise ValueError(f"每根 K 线需含 'date' 键，实际键={sorted(r)}")
-            r['date'] = str(r['date'])[:10]
-    fac = sorted(factors, key=lambda x: x['date'])
+    for n, r in enumerate(rows):
+        if date_col not in r:
+            raise ValueError(f"K 线第 {n} 行缺 'date' 键，实际键={sorted(r)}")
+        r['date'] = trading_day(r[date_col], f'K 线第 {n} 行')
+    fac = []
+    for n, f in enumerate(factors):
+        if 'date' not in f:
+            raise ValueError(f"复权因子第 {n} 条缺 'date' 键，实际键={sorted(f)}")
+        fac.append(dict(f, date=trading_day(f['date'], f'复权因子第 {n} 条')))
+    fac.sort(key=lambda f: f['date'])
+    order = sorted(range(len(rows)), key=lambda n: rows[n]['date'])
     out, i, cur = ([], 0, None)
-    for bar in sorted(rows, key=lambda b: b['date']):
+    for n in order:
+        bar = rows[n]
         while i < len(fac) and fac[i]['date'] <= bar['date']:
             cur = fac[i] if fund_mode else fac[i]['factor']
             i += 1
@@ -1060,7 +1085,6 @@ def apply_adjust(bars, factors: list, kind: str='qfq', price_keys=('open', 'high
         import pandas as pd
         res = pd.DataFrame(out)
         if getattr(bars, 'index', None) is not None and (not isinstance(bars.index, pd.RangeIndex)):
-            order = sorted(range(len(bars)), key=lambda n: str(bars.iloc[n][date_col])[:10])
             res.index = bars.index[order]
             res.index.name = bars.index.name
         return res
